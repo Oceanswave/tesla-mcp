@@ -122,8 +122,7 @@ export type SignedCommandRequest = {
 };
 
 export type SignedCommandResult =
-  | { ok: true }
-  | { ok: false; error: { code: VcpErrorCode; retryable: boolean; stage: string; reason?: string } };
+  { ok: true } | { ok: false; error: { code: VcpErrorCode; retryable: boolean; stage: string; reason?: string } };
 
 type Session = {
   responseEncryptionKey: Uint8Array;

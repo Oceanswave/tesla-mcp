@@ -236,6 +236,7 @@ The server runs nothing on its own. To lock the car every night (or on any other
 (cron, a systemd timer, an assistant's routine, a CI job) call the MCP tools at `https://<your-domain>/mcp` with
 `Authorization: Bearer <MCP_BEARER_TOKEN>` (or an access token for a [static client](#static-clients-one-per-agent)
 created for the job):
+
 1. Optionally call `tesla_auth_status`. If `authState` is `reauth_required`, alert the owner to sign in again
    (below) instead of trying to lock.
 2. Call `tesla_lock` with `{"confirm": true}` (and `vehicle_id` if the account has more than one car and
@@ -272,6 +273,7 @@ Without them those tools fail with `forbidden` and name the missing scope. A ref
 
 You need a Tesla developer account, a Cloudflare account, and a domain you control (Tesla fetches your public key
 from it). Node 22 or newer.
+
 1. **Create a Tesla developer application** at [developer.tesla.com](https://developer.tesla.com). Set the allowed
    origin to `https://<your-domain>` and the redirect URI to `https://<your-domain>/callback`, the same value
    `OAUTH_REDIRECT_BASE` will produce (step 3). Tesla's portal rejects domains that contain "tesla". Tick the scopes listed under [Scopes](#scopes): vehicle information,
@@ -373,6 +375,7 @@ from it). Node 22 or newer.
 ## Connecting MCP clients
 
 `/mcp` accepts either credential in `Authorization: Bearer ...`:
+
 - the static `MCP_BEARER_TOKEN`, exactly as before (compared in constant time), for scripts and clients that take a
   fixed header; or
 - an access token from the server's OAuth 2.1 front door, for clients such as Claude's custom connectors that sign
@@ -406,6 +409,7 @@ wrong passphrases from one IP, that IP is refused for 15 minutes. Only approve a
 
 In Claude, add a custom connector with the URL `https://tesla-mcp.sean-1b3.workers.dev/mcp` (or
 `https://<your-domain>/mcp` for your own deployment). Then either:
+
 - **Dynamic registration:** leave the OAuth client ID and secret empty. Claude registers itself at `/register`,
   opens `/authorize`, and you type `OAUTH_ADMIN_PASSPHRASE` to approve; or
 - **Static client:** create one (below) with the default redirect URIs, and paste its `client_id` and
@@ -440,6 +444,7 @@ curl -s -X DELETE https://<your-domain>/admin/clients/<client_id> -H "Authorizat
 ### Redirect URI allowlist
 
 Registration (`/register` and `/admin/clients`) and every `/authorize` request accept only:
+
 - `https://claude.ai/api/mcp/auth_callback` and `https://claude.com/api/mcp/auth_callback`;
 - `http://localhost:<any port>/<any path>` and `http://127.0.0.1:<any port>/<any path>`, for local MCP clients;
 - any URI listed, comma separated and matched exactly, in the `OAUTH_EXTRA_REDIRECT_URIS` var in `wrangler.jsonc`.
@@ -461,6 +466,7 @@ are generated at runtime. The Python cross-check of the VCSEC lock in `test/vcp-
 
 `bash conformance/run.sh` (needs Go and git) checks the shared vectors against Tesla's official Go implementation at
 a pinned commit of `teslamotors/vehicle-command`:
+
 - `test/vectors/vcsec-lock.json` and `test/vectors/infotainment-honk.json`: key derivation, the handshake, signing,
   the response request hash, and AES-GCM reply decryption, in both domains, through Tesla's Signer and Verifier.
 - `test/vectors/vcp-commands.json`: the payload of every signed command, byte for byte, as Tesla's own
