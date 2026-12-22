@@ -2,6 +2,7 @@
 
 What Tesla offers third-party apps, what this server covered before this change, and what it covers now.
 Audited 2026-10-29 against:
+
 - Tesla's Go library [`teslamotors/vehicle-command`](https://github.com/teslamotors/vehicle-command) at v0.4.1
   (`49977a18`, the commit `conformance/run.sh` pins): every command in `pkg/vehicle`, `pkg/proxy/command.go`
   (the Fleet REST name for each), `cmd/tesla-control`, and the `car_server.proto` / `vcsec.proto` messages.
