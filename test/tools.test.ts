@@ -456,10 +456,7 @@ describe("Fleet REST tools", () => {
     })) as ToolResult;
     expect(removed.isError).toBeFalsy();
     const request = tesla.fleetRequests.find((entry) => entry.method === "DELETE");
-    expect([request?.path, request?.search]).toEqual([
-      `/api/1/vehicles/${tesla.vehicleId}/drivers`,
-      "?share_user_id=42",
-    ]);
+    expect([request?.path, request?.search]).toEqual([`/api/1/vehicles/${tesla.vin}/drivers`, "?share_user_id=42"]);
     await client.close();
   });
 });
@@ -580,7 +577,12 @@ describe("energy tools", () => {
     const { client } = await connect();
     await client.callTool({
       name: "tesla_energy_history",
-      arguments: { period: "week", start_date: "2026-01-01T00:00:00Z", time_zone: "America/Los_Angeles" },
+      arguments: {
+        period: "week",
+        start_date: "2026-01-01T00:00:00Z",
+        end_date: "2026-01-08T00:00:00Z",
+        time_zone: "America/Los_Angeles",
+      },
     });
     const request = tesla.fleetRequests.find((entry) => entry.path.endsWith("/calendar_history"));
     expect(new URLSearchParams(request?.search)).toEqual(
@@ -588,6 +590,7 @@ describe("energy tools", () => {
         kind: "energy",
         period: "week",
         start_date: "2026-01-01T00:00:00Z",
+        end_date: "2026-01-08T00:00:00Z",
         time_zone: "America/Los_Angeles",
       }),
     );

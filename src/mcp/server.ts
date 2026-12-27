@@ -1,5 +1,6 @@
 import { type CallToolResult, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { bytesToBase64 } from "../bytes";
 import type { Env } from "../env";
 import type { AuditRow, EndpointSuccess, OwnerFailure, OwnerResult, OwnerState } from "../owner/state";
 import {
@@ -181,13 +182,25 @@ function catalogTool(owner: OwnerStub, spec: ToolSpec): ToolDefinition {
       params,
     })) as OwnerResult<EndpointSuccess>;
     if (!called.ok) return failure(called.error);
-    const { data, vehicleId: resolvedVehicle, energySiteId: resolvedSite } = called.data;
-    return result({
+    const { data, pagination, pdf, vehicleId: resolvedVehicle, energySiteId: resolvedSite } = called.data;
+    const output = result({
       summary: summaryText(spec.done, input),
       ...(resolvedVehicle ? { vehicleId: resolvedVehicle } : {}),
       ...(resolvedSite ? { energySiteId: resolvedSite } : {}),
       data: data ?? null,
+      ...(pagination ? { pagination } : {}),
     });
+    if (pdf && spec.endpoint === "charging_invoice") {
+      output.content.push({
+        type: "resource",
+        resource: {
+          uri: `tesla-mcp://invoices/${params.content_id}.pdf`,
+          mimeType: "application/pdf",
+          blob: bytesToBase64(pdf),
+        },
+      });
+    }
+    return output;
   };
 
   return {
@@ -262,10 +275,10 @@ export function toolDefinitions(owner: OwnerStub): ToolDefinition[] {
     {
       name: "tesla_wake",
       description:
-        "Wake the car so it can report status or take commands. Requires confirm set to true after the user asks. Waking uses a little battery; the car usually comes online within 30 seconds. Tesla scope: vehicle_cmds.",
+        "Wake the car so it can report status or take commands. Requires confirm set to true after the user asks. Waking uses a little battery. Tesla scope: vehicle_device_data.",
       inputSchema: z.object({ vehicle_id: vehicleId, confirm, dryRun }).strict(),
       annotations: COMMAND,
-      scopes: COMMAND_SCOPES,
+      scopes: READ_SCOPES,
       handler: (input) =>
         commandGate(owner, "wake", input, "wake the car", async () => {
           const woke = await owner.wake({ vehicleId: input.vehicle_id as string | undefined });

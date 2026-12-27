@@ -1,15 +1,32 @@
 // Tesla Fleet API (REST) calls. Signed vehicle commands go through
-// TeslaVcpSession; this module covers the plain JSON endpoints.
+// TeslaVcpSession. This module handles JSON and charging invoice PDFs.
 
+import { bytesFromBase64 } from "../bytes";
 import type { FleetRequest } from "./endpoints";
-import { defaultFetch, type FetchFn, fetchUpstream, readBoundedText } from "./http";
+import {
+  defaultFetch,
+  type FetchFn,
+  fetchUpstream,
+  mobileAccessDisabled,
+  readBoundedBytes,
+  readBoundedText,
+} from "./http";
+import { validVIN } from "./vcp/protocol";
 import { validFleetBaseUrl } from "./vcp/session";
 
 const FLEET_TIMEOUT_MS = 20_000;
 const MAX_FLEET_BODY_BYTES = 262_144;
+const MAX_INVOICE_BYTES = 2 * 1024 * 1024;
+const MAX_VEHICLE_PAGES = 25;
+
+export type FleetReply = { data: unknown; pagination?: Record<string, unknown>; pdf?: Uint8Array };
 
 export type FleetErrorCode =
   | "unauthorized"
+  | "remote_access_required"
+  | "incorrect_region"
+  | "payment_required"
+  | "account_locked"
   | "forbidden"
   | "vehicle_unavailable"
   | "not_found"
@@ -50,10 +67,12 @@ export function validVehicleId(value: unknown): value is string {
 
 function parseVehicle(value: unknown): VehicleSummary {
   const vehicle = record(value);
-  const id = vehicle?.id_s ?? (typeof vehicle?.id === "number" ? String(vehicle.id) : null);
+  const id =
+    vehicle?.id_s ??
+    (typeof vehicle?.id === "string" || Number.isSafeInteger(vehicle?.id) ? String(vehicle?.id) : null);
   const vin = shortString(vehicle?.vin, 17);
   const state = shortString(vehicle?.state, 32);
-  if (!vehicle || !validVehicleId(id) || !vin || !state) {
+  if (!vehicle || !validVehicleId(id) || !validVIN(vin) || !state) {
     throw new FleetError("bad_response", null);
   }
   return { id, vin, displayName: shortString(vehicle.display_name, 128), state };
@@ -70,46 +89,58 @@ export class FleetClient {
   }
 
   async listVehicles(accessToken: string): Promise<VehicleSummary[]> {
-    const response = await this.request(accessToken, "GET", "/api/1/vehicles");
-    if (!Array.isArray(response) || response.length > 100) throw new FleetError("bad_response", null);
-    return response.map(parseVehicle);
+    // An incomplete list could choose the wrong default vehicle. Only follow
+    // consecutive numeric pages on our own fixed path, never a response URL.
+    const vehicles = new Map<string, VehicleSummary>();
+    for (let page = 1; page <= MAX_VEHICLE_PAGES; page++) {
+      const path = page === 1 ? "/api/1/vehicles" : `/api/1/vehicles?page=${page}`;
+      const { data, pagination } = await this.request(accessToken, "GET", path);
+      if (!Array.isArray(data) || data.length > 100) throw new FleetError("bad_response", null);
+      for (const entry of data) {
+        const vehicle = parseVehicle(entry);
+        const previous = vehicles.get(vehicle.id);
+        if (previous && previous.vin !== vehicle.vin) throw new FleetError("bad_response", null);
+        vehicles.set(vehicle.id, vehicle);
+      }
+      if (!pagination || pagination.next === null) return [...vehicles.values()];
+      if (pagination.next !== page + 1) throw new FleetError("bad_response", null);
+    }
+    throw new FleetError("bad_response", null);
   }
 
-  async getVehicle(accessToken: string, vehicleId: string): Promise<VehicleSummary> {
-    return parseVehicle(await this.request(accessToken, "GET", `/api/1/vehicles/${this.id(vehicleId)}`));
+  async getVehicle(accessToken: string, vin: string): Promise<VehicleSummary> {
+    const vehicle = parseVehicle((await this.request(accessToken, "GET", this.vehiclePath(vin))).data);
+    if (vehicle.vin !== vin) throw new FleetError("bad_response", null);
+    return vehicle;
   }
 
   /** Never wakes the car: Fleet answers 408 when it is asleep. Location is
    * not requested. */
-  async vehicleData(accessToken: string, vehicleId: string): Promise<Record<string, unknown>> {
+  async vehicleData(accessToken: string, vin: string): Promise<Record<string, unknown>> {
     const endpoints = encodeURIComponent("charge_state;climate_state;vehicle_state");
     const data = record(
-      await this.request(
-        accessToken,
-        "GET",
-        `/api/1/vehicles/${this.id(vehicleId)}/vehicle_data?endpoints=${endpoints}`,
-      ),
+      (await this.request(accessToken, "GET", `${this.vehiclePath(vin)}/vehicle_data?endpoints=${endpoints}`)).data,
     );
     if (!data) throw new FleetError("bad_response", null);
     return data;
   }
 
-  async wakeUp(accessToken: string, vehicleId: string): Promise<{ state: string }> {
-    const response = record(await this.request(accessToken, "POST", `/api/1/vehicles/${this.id(vehicleId)}/wake_up`));
+  async wakeUp(accessToken: string, vin: string): Promise<{ state: string }> {
+    const response = record((await this.request(accessToken, "POST", `${this.vehiclePath(vin)}/wake_up`)).data);
     const state = shortString(response?.state, 32);
     if (!state) throw new FleetError("bad_response", null);
     return { state };
   }
 
-  private id(vehicleId: string): string {
-    if (!validVehicleId(vehicleId)) throw new FleetError("not_found", null);
-    return vehicleId;
+  private vehiclePath(vin: string): string {
+    if (!validVIN(vin)) throw new FleetError("not_found", null);
+    return `/api/1/vehicles/${vin}`;
   }
 
-  /** One allowlisted endpoint call (see endpoints.ts). Returns `response`. */
-  async call(accessToken: string, request: FleetRequest): Promise<unknown> {
+  /** One allowlisted endpoint call, keeping page metadata and attachments. */
+  async call(accessToken: string, request: FleetRequest): Promise<FleetReply> {
     if (!request.path.startsWith("/api/1/")) throw new FleetError("not_found", null);
-    return this.request(accessToken, request.method, request.path, request.body);
+    return this.request(accessToken, request.method, request.path, request.body, request.format);
   }
 
   private async request(
@@ -117,7 +148,8 @@ export class FleetClient {
     method: FleetRequest["method"],
     path: string,
     body: Record<string, unknown> = {},
-  ): Promise<unknown> {
+    format?: FleetRequest["format"],
+  ): Promise<FleetReply> {
     let response: Response;
     try {
       response = await fetchUpstream(
@@ -127,8 +159,8 @@ export class FleetClient {
           method,
           headers: {
             Authorization: `Bearer ${accessToken}`,
-            Accept: "application/json",
-            ...(method === "POST" ? { "Content-Type": "application/json" } : {}),
+            Accept: format === "pdf" ? "application/pdf, application/json" : "application/json",
+            "Content-Type": "application/json",
           },
           ...(method === "POST" ? { body: JSON.stringify(body) } : {}),
         },
@@ -137,13 +169,20 @@ export class FleetClient {
     } catch {
       throw new FleetError("upstream_error", null);
     }
-    if (response.status !== 200) {
-      await response.body?.cancel().catch(() => {});
+    if (response.status !== 200 && !(method === "POST" && response.status === 201)) {
       const status = response.status;
-      if (status === 401) throw new FleetError("unauthorized", status);
+      if (status === 401)
+        throw new FleetError(
+          (await mobileAccessDisabled(response)) ? "remote_access_required" : "unauthorized",
+          status,
+        );
+      await response.body?.cancel().catch(() => {});
+      if (status === 402) throw new FleetError("payment_required", status);
       if (status === 403) throw new FleetError("forbidden", status);
       if (status === 404) throw new FleetError("not_found", status);
       if (status === 408) throw new FleetError("vehicle_unavailable", status);
+      if (status === 421) throw new FleetError("incorrect_region", status);
+      if (status === 423) throw new FleetError("account_locked", status);
       if (status === 429) throw new FleetError("rate_limited", status);
       if (status === 400 || status === 422) throw new FleetError("invalid_request", status);
       if (status === 412 || status === 501) throw new FleetError("not_supported", status);
@@ -151,20 +190,45 @@ export class FleetClient {
     }
     let parsed: unknown;
     try {
-      parsed = JSON.parse(quoteEnergySiteIds(await readBoundedText(response, MAX_FLEET_BODY_BYTES)));
+      if (format === "pdf") return await readInvoice(response);
+      parsed = JSON.parse(quoteFleetIds(await readBoundedText(response, MAX_FLEET_BODY_BYTES)));
     } catch {
       throw new FleetError("bad_response", null);
     }
     const envelope = record(parsed);
-    if (!envelope || !("response" in envelope)) throw new FleetError("bad_response", null);
-    return envelope.response;
+    if (!envelope || !("response" in envelope) || envelope.error) throw new FleetError("bad_response", null);
+    const pagination = record(envelope.pagination);
+    if (envelope.pagination != null && !pagination) throw new FleetError("bad_response", null);
+    return { data: envelope.response, ...(pagination ? { pagination } : {}) };
   }
 }
 
-/** Energy site ids are integers that can exceed 2^53, which JSON.parse would
- * silently round. Read them as strings so they round-trip exactly. */
-export function quoteEnergySiteIds(text: string): string {
-  return text.replace(/("energy_site_id"\s*:\s*)(-?\d+)/g, '$1"$2"');
+/** Keep site ids as strings and preserve large Fleet record ids before
+ * JSON.parse would silently round them. Never rewrite quoted string data. */
+function quoteFleetIds(text: string): string {
+  return text.replace(
+    /("(?:energy_site_id|id|service_visit_id|share_user_id)"\s*:\s*)(\d+)(?=\s*[,}])/g,
+    (whole, key: string, value: string) =>
+      key.startsWith('"energy_site_id"') || value.length >= 16 ? `${key}"${value}"` : whole,
+  );
+}
+
+/** Tesla documents raw PDF content. Some responses wrap it in the usual
+ * JSON envelope. In either case cap bytes before building an MCP resource. */
+async function readInvoice(response: Response): Promise<FleetReply> {
+  let pdf: Uint8Array;
+  if (response.headers.get("Content-Type")?.toLowerCase().startsWith("application/json")) {
+    const limit = 4 * Math.ceil(MAX_INVOICE_BYTES / 3);
+    const body = JSON.parse(await readBoundedText(response, limit + 1024));
+    if (typeof body?.response !== "string" || body.error) throw new FleetError("bad_response", null);
+    pdf = bytesFromBase64(body.response, limit);
+  } else {
+    pdf = await readBoundedBytes(response, MAX_INVOICE_BYTES);
+  }
+  if (pdf.byteLength > MAX_INVOICE_BYTES || new TextDecoder().decode(pdf.subarray(0, 5)) !== "%PDF-") {
+    throw new FleetError("bad_response", null);
+  }
+  return { data: { mimeType: "application/pdf", bytes: pdf.byteLength }, pdf };
 }
 
 function num(value: unknown): number | null {

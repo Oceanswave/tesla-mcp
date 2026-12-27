@@ -473,12 +473,12 @@ export class FakeTesla {
     this.rest.set(`${method} ${path}`, () =>
       typeof response === "string"
         ? new Response(response, { status, headers: { "Content-Type": "application/json" } })
-        : Response.json(status === 200 ? { response } : { error: response }, { status }),
+        : Response.json(status >= 200 && status < 300 ? { response } : { error: response }, { status }),
     );
   }
 
   private installDefaultRest(): void {
-    const base = `/api/1/vehicles/${this.vehicleId}`;
+    const base = `/api/1/vehicles/${this.vin}`;
     // Written as text so the site id keeps all 16 digits on the wire.
     this.respond(
       "GET",
@@ -541,7 +541,7 @@ export class FakeTesla {
     }
     this.respond("POST", "/api/1/vehicles/fleet_status", { vehicle_command_protocol_required: true });
     this.respond("DELETE", `${base}/drivers`, true);
-    this.respond("POST", `${base}/invitations`, { id: "123", short_url: "https://ts.la/share" });
+    this.respond("POST", `${base}/invitations`, { id: "123", short_url: "https://ts.la/share" }, 201);
     this.respond("DELETE", `${base}/fleet_telemetry_config`, { updated_vehicles: 1 });
   }
 
@@ -588,7 +588,7 @@ export class FakeTesla {
       const [{ status }] = this.fleetOverrides.splice(override, 1) as [{ path: RegExp; status: number }];
       return Response.json({ error: "override" }, { status });
     }
-    const base = `/api/1/vehicles/${this.vehicleId}`;
+    const base = `/api/1/vehicles/${this.vin}`;
     if (request.method === "GET" && url.pathname === "/api/1/vehicles") {
       const vehicles = [this.vehicleJson(), ...this.otherVehicles];
       return Response.json({ response: vehicles, count: vehicles.length });
@@ -647,7 +647,10 @@ export class FakeTesla {
       if (this.state !== "online") return Response.json({ error: "vehicle unavailable" }, { status: 408 });
       return Response.json({ response: this.commandResult });
     }
-    if (request.method === "POST" && /^\/api\/1\/vehicles\/\d+\/invitations\/\d+\/revoke$/.test(url.pathname)) {
+    if (
+      request.method === "POST" &&
+      /^\/api\/1\/vehicles\/[A-HJ-NPR-Z0-9]{17}\/invitations\/\d+\/revoke$/.test(url.pathname)
+    ) {
       return Response.json({ response: true });
     }
     const canned = this.rest.get(`${request.method} ${url.pathname}`);

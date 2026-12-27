@@ -3,6 +3,7 @@
 /** Every tool behind DANGEROUS_COMMANDS_ENABLED, written out so adding or
  * ungating one is a deliberate test change. */
 export const DANGEROUS_TOOLS = [
+  "tesla_account_share_invite_redeem",
   "tesla_charge_port_open",
   "tesla_erase_user_data",
   "tesla_frunk_open",

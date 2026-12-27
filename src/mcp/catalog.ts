@@ -13,8 +13,11 @@ import {
   CALENDAR_PERIODS,
   EXPORT_RULES,
   type FleetEndpointName,
+  INVITATION_CODE,
+  INVOICE_ID,
   OPERATION_MODES,
   VEHICLE_DATA_ENDPOINTS,
+  WHEEL_HEAT_LEVELS,
 } from "../tesla/endpoints";
 import {
   CLIMATE_KEEPER_MODES,
@@ -106,6 +109,11 @@ const timeZone = z
   .regex(/^[A-Za-z]+(?:[/_+-][A-Za-z0-9]+)*$/)
   .describe("IANA time zone, for example America/Los_Angeles.");
 const percent = z.number().int().min(0).max(100);
+const historyWindow = { start_date: rfc3339, end_date: rfc3339, time_zone: timeZone };
+const pageInputs = (max: number) => ({
+  page: z.number().int().min(1).max(10_000).optional().describe("Page number, starting at 1."),
+  per_page: z.number().int().min(1).max(max).optional().describe(`Results per page, up to ${max}.`),
+});
 
 /** Seconds since the epoch: Tesla's schedule ids are creation timestamps. */
 function withScheduleId(input: Input): Input {
@@ -910,6 +918,12 @@ export const PING_TOOL = {
 const ENDPOINT_TOOLS: EndpointToolSpec[] = [
   // Vehicle data
   read(
+    "tesla_vehicle_info",
+    "vehicle_info",
+    "Vehicle information.",
+    "Get the Fleet account record for a vehicle, including access type, sharing restrictions and connectivity. Does not request live vehicle data or wake the car.",
+  ),
+  read(
     "tesla_vehicle_data",
     "vehicle_data",
     "Vehicle data.",
@@ -941,19 +955,52 @@ const ENDPOINT_TOOLS: EndpointToolSpec[] = [
     "nearby_charging_sites",
     "Nearby charging sites.",
     "Superchargers and destination chargers near the car's current location, with availability. The car must be online.",
+    {
+      input: {
+        count: z.number().int().min(1).max(100).optional().describe("How many sites to request."),
+        radius: z.number().int().min(1).max(1000).optional().describe("Search radius in miles."),
+        detail: z.boolean().optional().describe("Include site details."),
+      },
+    },
   ),
   read("tesla_vehicle_recent_alerts", "recent_alerts", "Recent alerts.", "Recent alerts the car has raised."),
   read(
     "tesla_vehicle_release_notes",
     "release_notes",
     "Release notes.",
-    "Release notes for the car's installed firmware.",
+    "Release notes for installed firmware, or an upcoming update when staged is true.",
+    {
+      input: {
+        staged: z.boolean().optional().describe("Request release notes for the upcoming update."),
+        language: z.number().int().min(0).max(65535).optional().describe("Tesla numeric language locale."),
+      },
+    },
   ),
   read(
     "tesla_vehicle_service_data",
     "service_data",
     "Service data.",
     "The car's service status (for example an open service visit).",
+  ),
+  read(
+    "tesla_vehicle_service_history",
+    "service_history",
+    "Completed service visits, newest first.",
+    "List completed service visits during current ownership. Follow pagination.next until null even on an empty page. Deduplicate by service_visit_id across pages.",
+    { input: pageInputs(50) },
+  ),
+  read(
+    "tesla_vehicle_service_history_visit",
+    "service_history_visit",
+    "Service visit details.",
+    "Get work performed, payment types and final invoice totals for one visit. Missing or third-party invoices can have a null cost.",
+    {
+      input: {
+        service_visit_id: z
+          .union([z.number().int().positive().max(Number.MAX_SAFE_INTEGER), z.string().regex(/^[1-9]\d{0,19}$/)])
+          .describe("service_visit_id from tesla_vehicle_service_history, not the SV number."),
+      },
+    },
   ),
   read(
     "tesla_vehicle_fleet_status",
@@ -1039,7 +1086,13 @@ const ENDPOINT_TOOLS: EndpointToolSpec[] = [
       destructive: true,
     },
   ),
-  read("tesla_vehicle_share_invites_list", "share_invites", "Share invites.", "Active invitations to share the car."),
+  read(
+    "tesla_vehicle_share_invites_list",
+    "share_invites",
+    "Share invites.",
+    "Active invitations to share the car. Follow pagination.next for more pages.",
+    { input: pageInputs(25) },
+  ),
   change(
     "tesla_vehicle_share_invite_create",
     "share_invite_create",
@@ -1063,6 +1116,45 @@ const ENDPOINT_TOOLS: EndpointToolSpec[] = [
       },
       destructive: true,
     },
+  ),
+
+  change(
+    "tesla_account_share_invite_redeem",
+    "share_invite_redeem",
+    "accept another owner's invitation to join their vehicle as a driver",
+    "The account accepted the share invitation.",
+    "Redeem a single-use invitation to join another owner's vehicle. Only accept an invitation the user recognizes.",
+    {
+      input: { code: z.string().regex(INVITATION_CODE).describe("Invitation code only, without the link.") },
+      dangerousAction: "share_access",
+      idempotent: false,
+    },
+  ),
+
+  // Fleet-only controls with no signed equivalent. Never retry another
+  // command or switch to a different transport if Tesla rejects them.
+  change(
+    "tesla_steering_wheel_auto_heat_set",
+    "remote_auto_steering_wheel_heat_climate_request",
+    (input) => `turn automatic steering wheel heating ${input.on ? "on" : "off"}`,
+    (input) => `Automatic steering wheel heating is ${input.on ? "on" : "off"}.`,
+    "Set automatic steering wheel heat with climate or Climate Keeper active. Fleet REST only. Some vehicles require signed commands and will refuse it.",
+    { input: { on } },
+  ),
+  change(
+    "tesla_steering_wheel_heater_set_level",
+    "remote_steering_wheel_heat_level_request",
+    (input) => `set steering wheel heat to ${input.level}`,
+    (input) => `Steering wheel heat is ${input.level}.`,
+    "Set steering wheel heat to off, low or high with climate or Climate Keeper active. Fleet REST only. Some vehicles require signed commands and will refuse it.",
+    { input: { level: z.enum(Object.keys(WHEEL_HEAT_LEVELS) as [keyof typeof WHEEL_HEAT_LEVELS]) } },
+  ),
+  change(
+    "tesla_sunroof_stop",
+    "sunroof_stop",
+    "stop the sunroof where it is",
+    "The sunroof has stopped.",
+    "Stop a moving powered sunroof. It can remain open. Fleet REST only. Some vehicles require signed commands and will refuse it.",
   ),
 
   // Navigation and sound (Fleet relays these; there is no signed message).
@@ -1168,9 +1260,7 @@ const ENDPOINT_TOOLS: EndpointToolSpec[] = [
     {
       input: {
         period: z.enum(CALENDAR_PERIODS),
-        start_date: rfc3339.optional(),
-        end_date: rfc3339.optional(),
-        time_zone: timeZone.optional(),
+        ...historyWindow,
       },
     },
   ),
@@ -1180,7 +1270,7 @@ const ENDPOINT_TOOLS: EndpointToolSpec[] = [
     "Backup history.",
     "Past grid outages (backup events) and their duration.",
     {
-      input: { start_date: rfc3339.optional(), end_date: rfc3339.optional(), time_zone: timeZone.optional() },
+      input: { period: z.enum(CALENDAR_PERIODS), ...historyWindow },
     },
   ),
   read(
@@ -1189,7 +1279,7 @@ const ENDPOINT_TOOLS: EndpointToolSpec[] = [
     "Wall Connector charge history.",
     "Wall Connector charging sessions and energy (Wh).",
     {
-      input: { start_date: rfc3339.optional(), end_date: rfc3339.optional(), time_zone: timeZone.optional() },
+      input: historyWindow,
     },
   ),
   read(
@@ -1266,6 +1356,13 @@ const ENDPOINT_TOOLS: EndpointToolSpec[] = [
 
   // Account
   read(
+    "tesla_account_charging_invoice",
+    "charging_invoice",
+    "Charging invoice attached as a PDF.",
+    "Fetch a charging invoice as an embedded PDF resource (up to 2 MiB). Use invoices.contentId from tesla_vehicle_charging_history.",
+    { input: { content_id: z.string().regex(INVOICE_ID).describe("The invoice contentId from a charging session.") } },
+  ),
+  read(
     "tesla_account_products",
     "products",
     "Products.",
@@ -1277,18 +1374,8 @@ const ENDPOINT_TOOLS: EndpointToolSpec[] = [
     "Account.",
     "The signed-in account's profile summary. Needs the user_data scope.",
   ),
-  read(
-    "tesla_account_region",
-    "user_region",
-    "Region.",
-    "The account's region and its Fleet API base URL. Needs the user_data scope.",
-  ),
-  read(
-    "tesla_account_orders",
-    "user_orders",
-    "Orders.",
-    "The account's active vehicle orders. Needs the user_data scope.",
-  ),
+  read("tesla_account_region", "user_region", "Region.", "The account's region and its Fleet API base URL."),
+  read("tesla_account_orders", "user_orders", "Orders.", "The account's active vehicle orders."),
   read(
     "tesla_account_feature_config",
     "user_feature_config",

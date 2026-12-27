@@ -16,11 +16,11 @@ import {
   type ScopeRequirement,
   signedCommandScopes,
 } from "../tesla/endpoints";
-import { FleetClient, FleetError, summarizeVehicleData, type VehicleSummary } from "../tesla/fleet";
+import { FleetClient, FleetError, type FleetReply, summarizeVehicleData, type VehicleSummary } from "../tesla/fleet";
 import { defaultFetch, type FetchFn, fetchUpstream, readBoundedText } from "../tesla/http";
 import { accessTokenClaims, newSignInState, SIGN_IN_STATE_PATTERN, SIGN_IN_STATE_TTL_MS } from "../tesla/oauth";
 import type { CommandParams } from "../tesla/vcp/payloads";
-import { isSignedCommandName, type SignedCommandName } from "../tesla/vcp/protocol";
+import { isSignedCommandName, type SignedCommandName, validVIN } from "../tesla/vcp/protocol";
 import type { SignedCommandResult, VcpErrorCode } from "../tesla/vcp/session";
 import { LOCK_POLICY, type LockFailureCode, type LockOutcome, lockWithRetry } from "./lock";
 import { decryptTokens, encryptTokens, importTokenKey, type StoredTokens } from "./tokens";
@@ -65,6 +65,10 @@ export type OwnerErrorCode =
   | "vehicle_asleep"
   | "tesla_unavailable"
   | "rate_limited"
+  | "remote_access_required"
+  | "payment_required"
+  | "account_locked"
+  | "incorrect_region"
   | "forbidden"
   | "invalid_request"
   | "not_supported"
@@ -94,8 +98,7 @@ export type EndpointInput = {
   params?: Readonly<Record<string, unknown>>;
 };
 
-/** `data` is Tesla's parsed JSON `response`, passed through as is. */
-export type EndpointSuccess = { data: unknown; vehicleId?: string; energySiteId?: string };
+export type EndpointSuccess = FleetReply & { vehicleId?: string; energySiteId?: string };
 
 export type OwnerResult<T> = { ok: true; data: T } | { ok: false; error: OwnerFailure };
 
@@ -538,6 +541,14 @@ export class OwnerState extends DurableObject<Env> {
       return { ok: false, error: { code: "invalid_request", message: `The ${error.param} value is not valid.` } };
     }
     if (error instanceof FleetError) {
+      if (
+        error.code === "remote_access_required" ||
+        error.code === "payment_required" ||
+        error.code === "account_locked" ||
+        error.code === "incorrect_region"
+      ) {
+        return { ok: false, error: { code: error.code, message: FLEET_ERROR_MESSAGES[error.code] } };
+      }
       if (error.code === "forbidden") return { ok: false, error: forbidden(scopes) };
       if (error.code === "invalid_request") {
         return {
@@ -587,7 +598,7 @@ export class OwnerState extends DurableObject<Env> {
     try {
       return { ok: true, data: await this.vehicles(true) };
     } catch (error) {
-      return this.failure(error);
+      return this.failure(error, { anyOf: ["vehicle_device_data"] });
     }
   }
 
@@ -600,12 +611,12 @@ export class OwnerState extends DurableObject<Env> {
   > {
     try {
       const vehicle = await this.resolveVehicle(vehicleId);
-      const current = await this.withToken((token) => this.fleet().getVehicle(token, vehicle.id));
+      const current = await this.withToken((token) => this.fleet().getVehicle(token, vehicle.vin));
       let status: ReturnType<typeof summarizeVehicleData> | null = null;
       let state = current.state;
       if (state === "online") {
         try {
-          status = summarizeVehicleData(await this.withToken((token) => this.fleet().vehicleData(token, vehicle.id)));
+          status = summarizeVehicleData(await this.withToken((token) => this.fleet().vehicleData(token, vehicle.vin)));
         } catch (error) {
           // Fell asleep between the two calls: report it, never wake.
           if (!(error instanceof FleetError) || error.code !== "vehicle_unavailable") throw error;
@@ -621,7 +632,7 @@ export class OwnerState extends DurableObject<Env> {
         },
       };
     } catch (error) {
-      return this.failure(error);
+      return this.failure(error, { anyOf: ["vehicle_device_data"] });
     }
   }
 
@@ -631,12 +642,12 @@ export class OwnerState extends DurableObject<Env> {
       try {
         const vehicle = await this.resolveVehicle(input.vehicleId);
         vehicleId = vehicle.id;
-        const result = await this.withToken((token) => this.fleet().wakeUp(token, vehicle.id));
+        const result = await this.withToken((token) => this.fleet().wakeUp(token, vehicle.vin));
         this.audit({ source: "tool", action: "wake", vehicleId, outcome: "ok", detail: `state ${result.state}` });
         return { ok: true as const, data: { vehicleId: vehicle.id, state: result.state } };
       } catch (error) {
         this.audit({ source: "tool", action: "wake", vehicleId, outcome: "error", detail: this.errorDetail(error) });
-        return this.failure(error);
+        return this.failure(error, { anyOf: ["vehicle_device_data"] });
       }
     });
   }
@@ -657,7 +668,7 @@ export class OwnerState extends DurableObject<Env> {
         {
           getState: async () => {
             try {
-              return (await this.withToken((token) => fleet.getVehicle(token, vehicle.id))).state;
+              return (await this.withToken((token) => fleet.getVehicle(token, vehicle.vin))).state;
             } catch (error) {
               if (
                 error instanceof FleetError &&
@@ -672,7 +683,7 @@ export class OwnerState extends DurableObject<Env> {
           },
           wake: async () => {
             try {
-              await this.withToken((token) => fleet.wakeUp(token, vehicle.id));
+              await this.withToken((token) => fleet.wakeUp(token, vehicle.vin));
             } catch (error) {
               // A failed wake_up just means "not online yet"; polling decides.
               if (
@@ -687,7 +698,8 @@ export class OwnerState extends DurableObject<Env> {
           sendLock: () => this.signed(vehicle.vin, "door_lock"),
           isLocked: async () => {
             try {
-              return summarizeVehicleData(await this.withToken((token) => fleet.vehicleData(token, vehicle.id))).locked;
+              return summarizeVehicleData(await this.withToken((token) => fleet.vehicleData(token, vehicle.vin)))
+                .locked;
             } catch (error) {
               if (error instanceof FleetError && error.code !== "unauthorized") return null;
               throw error;
@@ -731,7 +743,7 @@ export class OwnerState extends DurableObject<Env> {
 
   private async energySites(fresh = false): Promise<EnergySiteSummary[]> {
     if (!fresh && this.siteCache && this.clock() - this.siteCache.at < VEHICLE_CACHE_MS) return this.siteCache.sites;
-    const products = await this.withToken((token) =>
+    const { data: products } = await this.withToken((token) =>
       this.fleet().call(token, FLEET_ENDPOINTS.products.build({ params: {} })),
     );
     if (!Array.isArray(products)) throw new FleetError("bad_response", null);
@@ -791,6 +803,7 @@ export class OwnerState extends DurableObject<Env> {
     const run = async (): Promise<OwnerResult<EndpointSuccess>> => {
       let vehicleId: string | null = auditableVehicleId(input.vehicleId);
       let energySiteId: string | null = input.energySiteId ?? null;
+      let submitted = false;
       try {
         this.refuseDangerous("dangerousAction" in endpoint ? endpoint.dangerousAction : undefined);
         let vin: string | undefined;
@@ -807,12 +820,17 @@ export class OwnerState extends DurableObject<Env> {
           energySiteId: energySiteId ?? undefined,
           params,
         });
-        const data = await this.withToken((token) => this.fleet().call(token, request));
+        const reply = await this.withToken((token) => {
+          submitted = true;
+          return this.fleet().call(token, request);
+        });
+        const { data } = reply;
         if ("vehicleCommand" in endpoint) {
           const response = data && typeof data === "object" ? (data as Record<string, unknown>) : {};
+          if (typeof response.result !== "boolean") throw new FleetError("bad_response", null);
           if (response.result !== true) {
             const carReason = sanitizeCarReason(response.reason);
-            this.audit({ source: "tool", action: name, vehicleId, outcome: "error", detail: `rejected ${carReason}` });
+            this.audit({ source: "tool", action: name, vehicleId, outcome: "error", detail: "command_rejected" });
             return {
               ok: false,
               error: {
@@ -821,6 +839,15 @@ export class OwnerState extends DurableObject<Env> {
                 carReason,
                 message: `The car refused the command (${carReason}).`,
               },
+            };
+          }
+        } else if (endpoint.mutates) {
+          if (name === "share_invite_redeem" || name === "driver_remove") this.vehicleCache = null;
+          if (!acceptedMutation(name, data)) {
+            this.audit({ source: "tool", action: name, vehicleId, outcome: "error", detail: "command_rejected" });
+            return {
+              ok: false,
+              error: { code: "command_failed", reason: "command_rejected", message: "Tesla declined the change." },
             };
           }
         }
@@ -836,7 +863,7 @@ export class OwnerState extends DurableObject<Env> {
         return {
           ok: true,
           data: {
-            data,
+            ...reply,
             ...(vehicleId ? { vehicleId } : {}),
             ...(energySiteId ? { energySiteId } : {}),
           },
@@ -847,6 +874,7 @@ export class OwnerState extends DurableObject<Env> {
         // caller must check before repeating it (as for signed commands).
         const unknownOutcome =
           endpoint.mutates &&
+          submitted &&
           error instanceof FleetError &&
           (error.code === "bad_response" ||
             (error.code === "upstream_error" && (error.status === null || error.status >= 500)));
@@ -872,13 +900,32 @@ export class OwnerState extends DurableObject<Env> {
         // The vehicle or site was already resolved against the account, so a
         // 404 here is about the thing asked for (an expired invite, hardware
         // the site lacks), not about which vehicle it is.
-        if (error instanceof FleetError && error.code === "not_found") {
+        if (submitted && error instanceof FleetError && error.code === "not_found") {
+          if (name === "vehicle_data_cached") {
+            return { ok: false, error: { code: "not_found", message: "Tesla has no cached data for this car yet." } };
+          }
+          if (name === "service_history_visit") {
+            return {
+              ok: false,
+              error: { code: "not_found", message: "Tesla found no such service visit for this vehicle." },
+            };
+          }
           return {
             ok: false,
             error: {
               code: "not_found",
               message:
                 "Tesla found nothing for this request (for example an expired invite, or hardware this product lacks).",
+            },
+          };
+        }
+        if (submitted && error instanceof FleetError && error.code === "forbidden" && name === "service_history") {
+          return {
+            ok: false,
+            error: {
+              code: "forbidden",
+              message:
+                "Check the vehicle_device_data scope and ownership. Tesla also denies service history if it has no ownership start date.",
             },
           };
         }
@@ -924,9 +971,17 @@ export class OwnerState extends DurableObject<Env> {
           action: command,
           vehicleId,
           outcome: "error",
-          detail: `${code} ${stage}${reason ? ` ${reason}` : ""}`,
+          detail: `${code} ${stage}`,
         });
-        return { ok: false as const, error: signedFailure(code, stage, reason, signedCommandScopes(command)) };
+        return {
+          ok: false as const,
+          error: signedFailure(
+            code,
+            stage,
+            params.pin === undefined ? reason : undefined,
+            signedCommandScopes(command),
+          ),
+        };
       } catch (error) {
         this.audit({ source: "tool", action: command, vehicleId, outcome: "error", detail: this.errorDetail(error) });
         return this.failure(error, signedCommandScopes(command));
@@ -1091,6 +1146,38 @@ function forbidden(scopes: ScopeRequirement | undefined): OwnerFailure {
         "sign in again with it, or check that this account may use this vehicle or product."
       : "Tesla refused this request for this account.",
   };
+}
+
+const FLEET_ERROR_MESSAGES = {
+  remote_access_required: "Mobile access is turned off in the car. Turn it on in the car, then try again.",
+  payment_required: "Tesla requires payment for this request. Check the Fleet API account's billing.",
+  account_locked: "The Tesla account is locked. Contact Tesla to unlock it.",
+  incorrect_region: "This account belongs to another Fleet API region. Check TESLA_FLEET_BASE_URL.",
+};
+
+/** A successful HTTP exchange alone does not confirm a change. Treat a
+ * malformed acknowledgment as unknown so a caller will check before retrying. */
+function acceptedMutation(name: FleetEndpointName, data: unknown): boolean {
+  const value = data && typeof data === "object" ? (data as Record<string, unknown>) : {};
+  if (data === false || value.result === false) return false;
+  if (name === "driver_remove" && (data === "ok" || data === true)) return true;
+  if (name === "share_invite_revoke" && data === true) return true;
+  if (
+    name === "share_invite_create" &&
+    ID_PATTERN.test(String(value.id)) &&
+    (typeof value.short_url === "string" || typeof value.code === "string")
+  )
+    return true;
+  if (name === "share_invite_redeem" && validVIN(value.vin)) return true;
+  if (name === "fleet_telemetry_config_delete" && typeof value.updated_vehicles === "number")
+    return value.updated_vehicles > 0;
+  if (name.startsWith("energy_set_")) {
+    const result =
+      value.response && typeof value.response === "object" ? (value.response as Record<string, unknown>) : value;
+    if (typeof result.code === "number" && Number.isInteger(result.code))
+      return result.code >= 200 && result.code < 300;
+  }
+  throw new FleetError("bad_response", null);
 }
 
 /** The car's own reason ("is_charging", "already_set"), when short and
