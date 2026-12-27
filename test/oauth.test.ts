@@ -138,6 +138,218 @@ async function signIn(): Promise<{ clientId: string; tokens: Tokens }> {
   return { clientId, tokens: (await issued.json()) as Tokens };
 }
 
+describe("approved OAuth session lifetime", () => {
+  const DAY = 86400;
+  const request = (setting: string | undefined, req: Request) =>
+    handleRequest(req, { ...env, OAUTH_SESSION_EXPIRY_ENABLED: setting }, createExecutionContext());
+  const formRequest = (url: string, form: Record<string, string>) =>
+    new Request(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded", "CF-Connecting-IP": uniqueIp() },
+      body: new URLSearchParams(form),
+    });
+
+  async function clientWithPolicy(setting: string | undefined) {
+    const registered = await request(
+      setting,
+      new Request(`${BASE}/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          client_name: "Session test",
+          redirect_uris: [CLAUDE],
+          token_endpoint_auth_method: "none",
+          grant_types: ["authorization_code", "refresh_token"],
+          response_types: ["code"],
+        }),
+      }),
+    );
+    expect(registered.status).toBe(201);
+    const { client_id } = (await registered.json()) as { client_id: string };
+    const { challenge, verifier } = await pkce();
+    const url = authorizeUrl(client_id, challenge);
+    const page = await request(setting, new Request(url));
+    expect(page.status).toBe(200);
+    const html = await page.text();
+    const approveForm = (mode: string | undefined, passphrase = PASSPHRASE) =>
+      request(mode, formRequest(url, { csrf_token: csrfFrom(html), passphrase }));
+    async function issue(mode: string | undefined) {
+      const approval = await approveForm(setting);
+      expect(approval.status).toBe(302);
+      const code = new URL(approval.headers.get("Location") as string).searchParams.get("code") as string;
+      return request(
+        mode,
+        formRequest(`${BASE}/token`, {
+          grant_type: "authorization_code",
+          redirect_uri: CLAUDE,
+          client_id,
+          code,
+          code_verifier: verifier,
+          resource: RESOURCE,
+        }),
+      );
+    }
+    const refresh = (refresh_token: string) =>
+      request(
+        setting,
+        formRequest(`${BASE}/token`, {
+          grant_type: "refresh_token",
+          client_id,
+          refresh_token,
+          resource: RESOURCE,
+        }),
+      );
+    return { client_id, html, approveForm, issue, refresh };
+  }
+
+  async function storageExpiry(key: string) {
+    const found = (await env.OAUTH_KV.list({ prefix: key })).keys.find((entry) => entry.name === key);
+    if (!found) throw new Error("Expected an OAuth record");
+    return found.expiration;
+  }
+
+  async function grantExpiry(tokens: Tokens) {
+    const [userId, grantId] = tokens.refresh_token.split(":");
+    const key = `grant:${userId}:${grantId}`;
+    const row = await env.OAUTH_KV.get<{ expiresAt?: number }>(key, "json");
+    if (!row) throw new Error("Expected a stored grant");
+    return { stored: row.expiresAt, expiration: await storageExpiry(key) };
+  }
+
+  it.each([undefined, "true", "0", "False", ""])("keeps a 30-day approval with setting %s", async (setting) => {
+    const client = await clientWithPolicy(setting);
+    expect(client.html).toContain("expires after 30 days");
+    const issued = await client.issue(setting);
+    expect(issued.status).toBe(200);
+    const tokens = (await issued.json()) as Tokens;
+    const { stored, expiration } = await grantExpiry(tokens);
+    expect(expiration).toBe(stored);
+    expect(Math.abs((stored ?? 0) - Math.floor(Date.now() / 1000) - 30 * DAY)).toBeLessThan(30);
+    expect(await storageExpiry(`client:${client.client_id}`)).toBeGreaterThan(Math.floor(Date.now() / 1000));
+  });
+
+  it("keeps only approved clients and their rotating refresh grants beyond 90 days", async () => {
+    const client = await clientWithPolicy("false");
+    expect(client.html).toContain("no scheduled expiry");
+    const clientKey = `client:${client.client_id}`;
+    expect(await storageExpiry(clientKey)).toBeGreaterThan(Math.floor(Date.now() / 1000));
+    const issued = await client.issue("false");
+    expect(issued.status).toBe(200);
+    const tokens = (await issued.json()) as Tokens & { expires_in: number };
+    expect(tokens.expires_in).toBe(3600);
+    expect(await storageExpiry(clientKey)).toBeUndefined();
+    expect(await grantExpiry(tokens)).toStrictEqual({ stored: undefined, expiration: undefined });
+    const access = async (token: string) => (await request("false", mcpPost(`Bearer ${token}`))).status;
+    expect(await access(tokens.access_token)).toBe(200);
+
+    const future = Date.now() + 120 * DAY * 1000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(future);
+    try {
+      expect(await access(tokens.access_token)).toBe(401);
+      const renewed = await client.refresh(tokens.refresh_token);
+      expect(renewed.status).toBe(200);
+      const next = (await renewed.json()) as Tokens & { expires_in: number };
+      expect(next.expires_in).toBe(3600);
+      expect(next.refresh_token !== tokens.refresh_token).toBe(true);
+      expect(await grantExpiry(next)).toStrictEqual({ stored: undefined, expiration: undefined });
+      expect(await access(next.access_token)).toBe(200);
+      expect(await access(next.refresh_token)).toBe(401);
+      const removed = await request(
+        "false",
+        new Request(`${BASE}/admin/clients/${client.client_id}`, { method: "DELETE", headers: ADMIN }),
+      );
+      expect(removed.status).toBe(200);
+      expect(await access(next.access_token)).toBe(401);
+      expect((await client.refresh(next.refresh_token)).ok).toBe(false);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("does not make an existing time-limited grant permanent just by refreshing it", async () => {
+    const { tokens, clientId } = await signIn();
+    const initial = await grantExpiry(tokens);
+    const refreshed = await request(
+      "false",
+      formRequest(`${BASE}/token`, {
+        grant_type: "refresh_token",
+        client_id: clientId,
+        refresh_token: tokens.refresh_token,
+      }),
+    );
+    expect(refreshed.status).toBe(200);
+    const renewed = (await refreshed.json()) as Tokens;
+    expect(await grantExpiry(renewed)).toEqual(initial);
+    expect(initial.stored).toBeGreaterThan(0);
+  });
+
+  it("keeps the registered client's secret when approving without a schedule", async () => {
+    const registration = await request(
+      "false",
+      new Request(`${BASE}/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          client_name: "Session secret test",
+          redirect_uris: [CLAUDE],
+          token_endpoint_auth_method: "client_secret_basic",
+          grant_types: ["authorization_code", "refresh_token"],
+        }),
+      }),
+    );
+    expect(registration.status).toBe(201);
+    const { client_id, client_secret } = (await registration.json()) as { client_id: string; client_secret: string };
+    const { verifier, challenge } = await pkce();
+    const url = authorizeUrl(client_id, challenge);
+    const page = await request("false", new Request(url));
+    const approved = await request(
+      "false",
+      formRequest(url, { csrf_token: csrfFrom(await page.text()), passphrase: PASSPHRASE }),
+    );
+    expect(approved.status).toBe(302);
+    const code = new URL(approved.headers.get("Location") as string).searchParams.get("code") as string;
+    const redeem = (secret: string) => {
+      const req = formRequest(`${BASE}/token`, {
+        grant_type: "authorization_code",
+        code,
+        redirect_uri: CLAUDE,
+        code_verifier: verifier,
+      });
+      req.headers.set("Authorization", `Basic ${btoa(`${client_id}:${secret}`)}`);
+      return request("false", req);
+    };
+    expect((await redeem("invalid")).ok).toBe(false);
+    const response = await redeem(client_secret);
+    expect(response.status).toBe(200);
+    expect(await grantExpiry((await response.json()) as Tokens)).toStrictEqual({
+      stored: undefined,
+      expiration: undefined,
+    });
+  });
+
+  it("leaves a registration temporary when the passphrase was rejected", async () => {
+    const client = await clientWithPolicy("false");
+    const denied = await client.approveForm("false", "incorrect");
+    expect(denied.status).toBe(403);
+    expect(await denied.text()).toContain("no scheduled expiry");
+    expect(await storageExpiry(`client:${client.client_id}`)).toBeGreaterThan(0);
+  });
+
+  it("requires a fresh form if the approval lifetime changes", async () => {
+    const client = await clientWithPolicy("true");
+    expect((await client.approveForm("false")).status).toBe(403);
+    expect(await storageExpiry(`client:${client.client_id}`)).toBeGreaterThan(0);
+  });
+
+  it("never upgrades a pending code when a deployment disables the cutoff", async () => {
+    const client = await clientWithPolicy("true");
+    const response = await client.issue("false");
+    expect(response.status).toBe(400);
+    expect(((await response.json()) as { error: string }).error).toBe("invalid_grant");
+    expect(await storageExpiry(`client:${client.client_id}`)).toBeGreaterThan(0);
+  });
+});
+
 describe("OAuth discovery", () => {
   it("publishes authorization server metadata with CORS", async () => {
     const response = await SELF.fetch(`${BASE}/.well-known/oauth-authorization-server`, {

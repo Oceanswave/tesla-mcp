@@ -16,6 +16,7 @@ import { bytesToHex, secretsEqual, sha256 } from "../bytes";
 import type { Env } from "../env";
 import { escapeHtml, htmlPage } from "../html";
 import { redirectUriAllowed } from "./redirects";
+import { persistentApprovals } from "./server";
 
 /** How long an approval page stays usable. */
 const APPROVAL_TTL_SECONDS = 600;
@@ -41,13 +42,17 @@ function redirect(location: string): Response {
 }
 
 // ---------------------------------------------------------------------------
-// One-time approval tokens (CSRF). Stored hashed, bound to the request's query
-// string, and deleted on first use.
+// One-time approval tokens (CSRF). Bind the form to both the request and the
+// session lifetime the owner saw. A policy change requires a fresh form.
 // ---------------------------------------------------------------------------
+
+function approvalBinding(env: Env, url: URL): Promise<string> {
+  return digest(JSON.stringify([url.search, persistentApprovals(env)]));
+}
 
 async function issueApprovalToken(env: Env, url: URL): Promise<string> {
   const token = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
-  await env.OAUTH_KV.put(`approval:${await digest(token)}`, await digest(url.search), {
+  await env.OAUTH_KV.put(`approval:${await digest(token)}`, await approvalBinding(env, url), {
     expirationTtl: APPROVAL_TTL_SECONDS,
   });
   return token;
@@ -59,7 +64,7 @@ async function consumeApprovalToken(env: Env, url: URL, token: string): Promise<
   const bound = await env.OAUTH_KV.get(key);
   if (bound === null) return false;
   await env.OAUTH_KV.delete(key);
-  return bound === (await digest(url.search));
+  return bound === (await approvalBinding(env, url));
 }
 
 // ---------------------------------------------------------------------------
@@ -97,6 +102,7 @@ function approvalPage(
   auth: AuthRequest,
   clientName: string,
   token: string,
+  persistent: boolean,
   status = 200,
   notice?: string,
 ): Response {
@@ -106,6 +112,7 @@ function approvalPage(
     `<h1>Approve an MCP client</h1>
 ${notice ? `<p><strong>${escapeHtml(notice)}</strong></p>\n` : ""}<p><strong>${escapeHtml(clientName)}</strong> is asking to use this server's Tesla tools.</p>
 <p>After approval it returns to: <code>${escapeHtml(auth.redirectUri)}</code></p>
+<p>${persistent ? "This approval has no scheduled expiry. Revoke the client to end access." : "This approval expires after 30 days."}</p>
 <p>Only approve a connection you just started yourself.</p>
 <form method="post" action="${escapeHtml(action)}">
 <input type="hidden" name="csrf_token" value="${escapeHtml(token)}">
@@ -157,7 +164,9 @@ export async function handleAuthorize(
   const client = await oauth.lookupClient(auth.clientId);
   const clientName = client?.clientName?.trim() || "An unnamed client";
 
-  if (request.method === "GET") return approvalPage(url, auth, clientName, await issueApprovalToken(env, url));
+  const persistent = persistentApprovals(env);
+  if (request.method === "GET")
+    return approvalPage(url, auth, clientName, await issueApprovalToken(env, url), persistent);
 
   const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
   const now = Math.floor(Date.now() / 1000);
@@ -180,15 +189,28 @@ export async function handleAuthorize(
   }
   if (!(await secretsEqual(form.get("passphrase") ?? "", passphrase))) {
     await recordFailure(env, ip, now);
-    return approvalPage(url, auth, clientName, await issueApprovalToken(env, url), 403, "Wrong passphrase.");
+    return approvalPage(
+      url,
+      auth,
+      clientName,
+      await issueApprovalToken(env, url),
+      persistent,
+      403,
+      "Wrong passphrase.",
+    );
   }
 
+  // An approved grant cannot outlive its client. Re-save the registration
+  // through the provider with the approved lifetime and the same credentials.
+  if (persistent && !(await oauth.updateClient(auth.clientId, {}))) {
+    return message("Client no longer registered", "Start connecting again from your MCP client.", 400);
+  }
   const { redirectTo } = await oauth.completeAuthorization({
     request: auth,
     userId: OWNER_ID,
     metadata: { approvedAt: new Date(now * 1000).toISOString() },
     scope: auth.scope,
-    props: { ownerId: OWNER_ID },
+    props: { ownerId: OWNER_ID, persistentApproval: persistent },
   });
   return redirect(redirectTo);
 }

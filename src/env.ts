@@ -24,6 +24,8 @@ export interface Env {
   /** Comma-separated redirect URIs allowed for OAuth clients beyond the
    * built-in Claude and loopback ones. */
   OAUTH_EXTRA_REDIRECT_URIS: string;
+  /** Only the literal "false" removes scheduled expiry for approved OAuth sessions. */
+  OAUTH_SESSION_EXPIRY_ENABLED?: string;
   /** "true" logs each webhook payload instead of sending it. */
   NOTIFY_DRY_RUN: string;
   /** Comma-separated audit actions and outcomes that notify; empty means all.

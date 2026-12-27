@@ -44,6 +44,9 @@
     // Extra OAuth redirect URIs, comma separated, beyond the built-in Claude
     // callbacks and http://localhost / http://127.0.0.1 on any port.
     "OAUTH_EXTRA_REDIRECT_URIS": "",
+    // Keep the provider's 30-day approval lifetime by default. Set to "false"
+    // for persistent approvals with rotating, short-lived access credentials.
+    "OAUTH_SESSION_EXPIRY_ENABLED": "true",
     // Set to "true" to log masked audit events instead of delivering them.
     // Live delivery requires both NOTIFY_URL and NOTIFY_AUTH secrets.
     "NOTIFY_DRY_RUN": "false"

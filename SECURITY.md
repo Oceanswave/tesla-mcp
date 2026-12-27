@@ -26,6 +26,11 @@ including location when the token allows it.
 | Key mismatch or misconfiguration       | The private key must match the published public key (checked by signing and verifying) before any command is signed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | Request smuggling of large bodies      | `/mcp` bodies are capped at 64 KiB; upstream Tesla responses are size- and time-bounded; redirects are not followed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 
+OAuth access tokens last one hour. By default approvals expire after 30 days. Setting
+`OAUTH_SESSION_EXPIRY_ENABLED` to `"false"` keeps new owner approvals and their client registrations
+until revoked. Protect the rotating refresh token like a long-lived credential. Revoke access promptly
+if the client is lost or compromised. See [OAuth session lifetime](README.md#oauth-session-lifetime).
+
 Known limitations of the MVP: one owner identity, so the static bearer token and every approved OAuth client can use
 every registered tool (there are no scopes per client); the passphrase limit is kept in KV, which is eventually
 consistent, so a burst spread across locations can get a few more tries; VCSEC replies are not encrypted by the vehicle, so VCSEC results are reported as Tesla
