@@ -33,7 +33,6 @@
   },
   "overrides": {
     "sharp": "0.35.5",
-    "undici": "7.29.1",
     "@cloudflare/vitest-plugin": {
       "wrangler": "$wrangler"
     }
