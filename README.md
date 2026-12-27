@@ -218,7 +218,10 @@ which is optional when the account has one site. See [Scopes](#scopes) for acces
 - Use `page` and `per_page` with `tesla_vehicle_service_history`. Keep following `pagination.next` until
   it is null, even on empty pages. Deduplicate by `service_visit_id` and pass that id unchanged to
   `tesla_vehicle_service_history_visit`. Large ids arrive as strings. Tesla can withhold costs and work items.
-- Pass a charging session's `invoices.contentId` as `content_id` to `tesla_account_charging_invoice`.
+- Charging history returns the requested page under `data.data`. Follow `pagination.next` for more.
+  The optional sort applies to the current page. Pass both time bounds for a repeatable search.
+  A missing start defaults to the Unix epoch and a missing end defaults to the current time.
+- Pass an invoice's `invoices[].contentId` as `content_id` to `tesla_account_charging_invoice`.
   The MCP response includes a PDF resource in `content`. The structured result gives its type and size.
   Invoices, service records, invitation links and codes can contain private information.
 - Energy, backup and charge history require `start_date` and `end_date` with RFC 3339 offsets and an

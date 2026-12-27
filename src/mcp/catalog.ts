@@ -1026,15 +1026,21 @@ const ENDPOINT_TOOLS: EndpointToolSpec[] = [
     "tesla_vehicle_charging_history",
     "charging_history",
     "Charging history.",
-    "Paid charging history (Supercharger sessions, fees) for the car. Needs the vehicle_charging_cmds scope.",
+    "Page through paid charging sessions and fees. Sorting applies to this page only. Supplying only start or end uses now or the Unix epoch for the other bound. Needs the vehicle_charging_cmds scope.",
     {
       input: {
         start_time: rfc3339.optional(),
         end_time: rfc3339.optional(),
         page: z.number().int().min(1).max(10_000).optional().describe("Page number, from 1."),
         page_size: z.number().int().min(1).max(50).optional(),
-        sort_by: z.enum(["chargeStartDateTime", "totalEnergyDispensed"]).optional(),
-        sort_order: z.enum(["ASC", "DESC"]).optional(),
+        sort_by: z
+          .enum(["chargeStartDateTime", "totalEnergyDispensed"])
+          .optional()
+          .describe("Sort this page by start time or energy in kWh. Missing values sort last."),
+        sort_order: z
+          .enum(["ASC", "DESC"])
+          .optional()
+          .describe("Direction within this page. Defaults to DESC for a selected sort field."),
       },
     },
   ),

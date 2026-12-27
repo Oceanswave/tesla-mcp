@@ -87,7 +87,7 @@ export type OwnerErrorCode =
 export type OwnerFailure = {
   code: OwnerErrorCode;
   message: string;
-  reason?: LockFailureCode | VcpErrorCode;
+  reason?: LockFailureCode | VcpErrorCode | "bad_response" | "upstream_error";
   carReason?: string;
 };
 
@@ -607,6 +607,15 @@ export class OwnerState extends DurableObject<Env> {
           ok: false,
           error: { code: "vehicle_not_found", message: "That vehicle is not on this Tesla account." },
         };
+      }
+      if (error.code === "bad_response" || error.code === "upstream_error") {
+        const message =
+          error.code === "bad_response"
+            ? "Tesla returned an unreadable or unexpected response."
+            : error.status === null
+              ? "The Fleet API request could not be completed. Try again shortly."
+              : `The Fleet API returned HTTP ${error.status}. Try again shortly.`;
+        return { ok: false, error: { code: "tesla_unavailable", reason: error.code, message } };
       }
     }
     return {

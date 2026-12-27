@@ -423,18 +423,23 @@ describe("Fleet REST tools", () => {
     tesla.install();
     const { client } = await connect();
     await client.callTool({ name: "tesla_vehicle_warranty", arguments: {} });
-    await client.callTool({
+    const result = await client.callTool({
       name: "tesla_vehicle_charging_history",
       arguments: { start_time: "2026-01-01T00:00:00-08:00", page_size: 10, sort_order: "DESC" },
     });
+    expect(result.isError).toBeFalsy();
     const [warranty, history] = tesla.fleetRequests.filter((request) => request.path.startsWith("/api/1/dx/"));
     expect(warranty?.search).toBe(`?vin=${tesla.vin}`);
-    expect(new URLSearchParams(history?.search)).toEqual(
+    const filters = new URLSearchParams(history?.search);
+    const end = filters.get("endTime");
+    expect(Math.abs(Date.now() - Date.parse(end ?? ""))).toBeLessThan(10000);
+    expect(filters).toEqual(
       new URLSearchParams({
         vin: tesla.vin,
         startTime: "2026-01-01T00:00:00-08:00",
+        endTime: end as string,
+        pageNo: "1",
         pageSize: "10",
-        sortOrder: "DESC",
       }),
     );
     await client.close();
@@ -685,7 +690,11 @@ describe("error reporting", () => {
     // A read that fails the same way is just unavailable: nothing changed.
     tesla.fleetOverrides.push({ path: /\/live_status$/, status: 502 });
     const read = (await client.callTool({ name: "tesla_energy_live_status", arguments: {} })) as ToolResult;
-    expect(read.structuredContent).toMatchObject({ error: "tesla_unavailable" });
+    expect(read.structuredContent).toMatchObject({
+      error: "tesla_unavailable",
+      reason: "upstream_error",
+      summary: expect.stringMatching(/HTTP 502/),
+    });
     await client.close();
   });
 

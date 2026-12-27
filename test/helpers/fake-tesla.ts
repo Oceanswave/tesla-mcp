@@ -536,10 +536,10 @@ export class FakeTesla {
       "/api/1/dx/warranty/details",
       "/api/1/dx/vehicles/subscriptions/eligibility",
       "/api/1/dx/vehicles/upgrades/eligibility",
-      "/api/1/dx/charging/history",
     ]) {
       this.respond("GET", path, { endpoint: path });
     }
+    this.respond("GET", "/api/1/dx/charging/history", '{"data":[],"totalResults":0}');
     this.respond("POST", "/api/1/vehicles/fleet_status", { vehicle_command_protocol_required: true });
     this.respond("DELETE", `${base}/drivers`, true);
     this.respond("POST", `${base}/invitations`, { id: "123", short_url: "https://ts.la/share" }, 201);
