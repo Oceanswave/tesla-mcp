@@ -99,6 +99,7 @@ async function commandGate(
   describe: string,
   run: () => Promise<CallToolResult>,
   validate?: () => void,
+  dangerous = false,
 ): Promise<CallToolResult> {
   const requested = typeof input.vehicle_id === "string" ? input.vehicle_id : null;
   // The audit log keeps Fleet ids only; a VIN stays out of it.
@@ -110,6 +111,7 @@ async function commandGate(
       vehicleId: vehicle,
       outcome: "denied",
       detail: "confirm_required",
+      dangerous,
     });
     return result(
       {
@@ -129,6 +131,7 @@ async function commandGate(
       vehicleId: vehicle,
       outcome: "denied",
       detail: "invalid_request",
+      dangerous,
     });
     return failure({
       code: "invalid_request",
@@ -136,7 +139,14 @@ async function commandGate(
     });
   }
   if (input.dryRun === true) {
-    await owner.recordAudit({ source: "tool", action, vehicleId: vehicle, outcome: "ok", detail: "dry_run" });
+    await owner.recordAudit({
+      source: "tool",
+      action,
+      vehicleId: vehicle,
+      outcome: "ok",
+      detail: "dry_run",
+      dangerous,
+    });
     return result({
       summary: `Dry run: this would ${describe}. Nothing was sent to Tesla.`,
       dryRun: true,
@@ -253,6 +263,7 @@ function catalogTool(owner: OwnerStub, spec: ToolSpec): ToolDefinition {
                   params,
                 });
             },
+            spec.dangerousAction !== undefined,
           );
         }
       : run,

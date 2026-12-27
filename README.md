@@ -274,6 +274,72 @@ created for the job):
 3. Require `confirmed: true` for success. Alert the owner on an unconfirmed lock or an error.
    Report `error` and `reason` when available. Avoid immediate retries after an uncertain outcome.
 
+## Command notifications (webhook)
+
+Notifications are off by default. When enabled, the server sends a JSON POST for each selected audit row in the
+background. Slow or failed delivery leaves the command result unchanged. A read generates no command event, though
+a sign-in or refresh failure during a read can produce a system event.
+
+### Test without waking a vehicle
+
+1. Set `NOTIFY_DRY_RUN` to `"true"` in `vars` in the ignored `wrangler.owner.jsonc` and deploy with
+   `npx wrangler deploy --config wrangler.owner.jsonc --keep-vars`. No webhook secrets are needed for this step.
+2. Run `npx wrangler tail --config wrangler.owner.jsonc` and call `tesla_wake` with
+   `{"confirm": true, "dryRun": true}`. Check for a masked `dry_run` event. The tool skips Tesla and the
+   Worker logs the payload without contacting the webhook. Treat these logs as private.
+3. To enable delivery, choose a trusted HTTPS receiver. Its URL must have no embedded credentials or fragment.
+   Store the URL and the receiver's full `Authorization` header value, including the scheme, as separate secrets.
+   Use a dedicated credential for this receiver. Keep Tesla and MCP credentials separate.
+
+   ```sh
+   npx wrangler secret put NOTIFY_URL --config wrangler.owner.jsonc
+   npx wrangler secret put NOTIFY_AUTH --config wrangler.owner.jsonc
+   ```
+
+4. Set `NOTIFY_DRY_RUN` back to `"false"` and deploy again. Repeat the **tool** dry run to test live delivery
+   without waking the vehicle. Verify the event at the receiver. A missing or invalid secret prevents delivery.
+   To disable delivery, remove `NOTIFY_URL` with `npx wrangler secret delete NOTIFY_URL --config wrangler.owner.jsonc`.
+
+### Payload
+
+```json
+{
+  "source": "tesla-mcp",
+  "event": "command",
+  "id": "1042",
+  "ts": "2026-10-31T12:00:00.000Z",
+  "action": "door_unlock",
+  "caller": "tool",
+  "outcome": "denied",
+  "detail": "dangerous_disabled",
+  "vehicle": "…0123",
+  "dangerous": true
+}
+```
+
+- `id` identifies the audit row. `action`, `outcome` and `detail` correspond to `tesla_audit_recent`.
+- `caller` is `tool` for a command or `system` for events such as `tokens_seeded`, `token_refresh` and `browser_sign_in`.
+- `vehicle` is `null` when no Fleet vehicle id is available. Vehicle and energy site ids show only their last
+  four characters. Short ids are hidden entirely. The payload omits tokens, full VINs, locations and command inputs.
+- `dangerous` indicates that the [safety model](#safety-model) gates the command, even if the server refused it.
+
+The receiver should check the `Authorization` header and deduplicate by `Idempotency-Key` (`tesla-<id>`).
+Delivery is best effort. Each attempt has a five-second timeout. Network errors, timeouts and 5xx responses
+except 504 get one retry with the same key. The server never follows redirects or retries a 4xx or 504.
+
+### Filters
+
+Optional comma-separated lists in `vars` in `wrangler.owner.jsonc` control routine delivery. Empty lists
+match all events. When both lists are set, both must match.
+
+- `NOTIFY_ACTIONS` takes audit action names from `tesla_audit_recent`, for example `lock,wake,door_unlock`.
+- `NOTIFY_OUTCOMES` accepts `ok`, `error` and `denied`.
+
+An audited `denied` event always bypasses the filters. Examples include a missing confirmation, an invalid
+combination of command parameters and a refusal at the dangerous-command gate. A tool dry run produces an
+`ok` event with `detail` set to `dry_run`. Only the Worker setting `NOTIFY_DRY_RUN` suppresses delivery
+of every selected event while previewing the payloads in logs.
+
 ## Scopes
 
 Browser sign-in (`/login`) asks Tesla for all nine scopes the tools use, with `prompt_missing_scopes=true` so an

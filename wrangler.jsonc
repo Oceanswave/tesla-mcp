@@ -43,6 +43,9 @@
     "DEFAULT_VIN": "",
     // Extra OAuth redirect URIs, comma separated, beyond the built-in Claude
     // callbacks and http://localhost / http://127.0.0.1 on any port.
-    "OAUTH_EXTRA_REDIRECT_URIS": ""
+    "OAUTH_EXTRA_REDIRECT_URIS": "",
+    // Set to "true" to log masked audit events instead of delivering them.
+    // Live delivery requires both NOTIFY_URL and NOTIFY_AUTH secrets.
+    "NOTIFY_DRY_RUN": "false"
   }
 }

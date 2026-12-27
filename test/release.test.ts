@@ -11,6 +11,9 @@ describe("public release", () => {
       expect(parsed.vars[key] === "", key).toBe(true);
     }
     expect(parsed.vars.DANGEROUS_COMMANDS_ENABLED).toBe("false");
+    expect(parsed.vars.NOTIFY_DRY_RUN).toBe("false");
+    expect(parsed.vars).not.toHaveProperty("NOTIFY_URL");
+    expect(parsed.vars).not.toHaveProperty("NOTIFY_AUTH");
     expect(parsed.kv_namespaces[0].id === "REPLACE_WITH_OAUTH_KV_ID").toBe(true);
   });
   it("documents every registered tool exactly once with its correct gate", () => {

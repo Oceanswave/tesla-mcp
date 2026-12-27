@@ -42,6 +42,12 @@ export default defineConfig({
           OAUTH_REDIRECT_BASE: "https://sign-in.example.net/",
           // Always test the safe default, independent of local configuration.
           DANGEROUS_COMMANDS_ENABLED: "false",
+          // Tests opt in only with the in-memory receiver in notify.test.ts.
+          NOTIFY_URL: "",
+          NOTIFY_AUTH: "",
+          NOTIFY_DRY_RUN: "false",
+          NOTIFY_ACTIONS: "",
+          NOTIFY_OUTCOMES: "",
         },
       },
     }),
