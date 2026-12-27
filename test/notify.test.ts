@@ -633,6 +633,8 @@ describe("OwnerState notifications", () => {
   });
 
   it("does not post with no URL configured", async () => {
+    expect(Boolean(env.NOTIFY_URL || env.NOTIFY_AUTH)).toBe(false);
+    expect(env.NOTIFY_DRY_RUN).toBe("false");
     const tesla = new FakeTesla();
     const posts = installWebhook(tesla);
     const stub = env.OWNER.get(env.OWNER.idFromName(uniqueName("notify")));
