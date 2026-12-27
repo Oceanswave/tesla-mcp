@@ -41,11 +41,22 @@ function selected(env: NotifyEnv, event: NotifyEvent): boolean {
   return allowed(env.NOTIFY_ACTIONS, event.action) && allowed(env.NOTIFY_OUTCOMES, event.outcome);
 }
 
-const lastFour = (id: string) => `…${id.slice(-4)}`;
+const lastFour = (id: string) => (id.length <= 4 ? "…" : `…${id.slice(-4)}`);
 
-/** Audit details can carry an energy site id, and a car's reason text is not
- * ours: neither may leave as a full VIN or Fleet id. */
-const maskIds = (detail: string) => detail.replace(/\b[A-HJ-NPR-Z0-9]{17}\b|\d{5,}/g, lastFour);
+/** Mask energy sites even when their id is short. Preserve HTTP codes and
+ * retry counts. VIN masking is defense in depth for future audit details. */
+const maskIds = (detail: string) =>
+  detail.replace(/\bsite \d{1,4}\b/g, "site …").replace(/\b[A-HJ-NPR-Z0-9]{17}\b|\d{5,}/gi, lastFour);
+
+function validDestination(value: string): boolean {
+  if (!/^https:\/\/[^/]/i.test(value) || /[\s\\#]/.test(value)) return false;
+  try {
+    const url = new URL(value);
+    return Boolean(url.hostname) && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
 
 function payload(event: NotifyEvent): string {
   return JSON.stringify({
@@ -69,7 +80,9 @@ async function send(fetchFn: FetchFn, url: string, init: RequestInit): Promise<S
   try {
     response = await fetchUpstream(fetchFn, url, init, SEND_TIMEOUT_MS);
   } catch (error) {
-    return { reason: error instanceof Error ? error.name : "unknown", retry: true };
+    // The transport can include the secret URL in an error name or message.
+    const reason = error instanceof Error && error.name === "TimeoutError" ? "TimeoutError" : "network_error";
+    return { reason, retry: true };
   }
   await response.body?.cancel().catch(() => {});
   if (response.ok) return null;
@@ -79,27 +92,30 @@ async function send(fetchFn: FetchFn, url: string, init: RequestInit): Promise<S
 
 export async function notifyAudit(env: NotifyEnv, fetchFn: FetchFn, event: NotifyEvent): Promise<void> {
   try {
-    if (!selected(env, event)) return;
-    const body = payload(event);
-    if (env.NOTIFY_DRY_RUN === "true") {
-      console.log(`[tesla-mcp] notify dry run: ${body}`);
+    const dryRun = env.NOTIFY_DRY_RUN === "true";
+    const url = env.NOTIFY_URL?.trim();
+    if ((!dryRun && !url) || !selected(env, event)) return;
+    if (dryRun) {
+      console.log(`[tesla-mcp] notify dry run: ${payload(event)}`);
       return;
     }
-    const url = env.NOTIFY_URL?.trim();
-    if (!url) return;
-    const authorization = env.NOTIFY_AUTH?.trim();
-    if (!authorization) {
-      console.error("[tesla-mcp] notify skipped: NOTIFY_AUTH is not set");
+    if (!url || !validDestination(url)) {
+      console.error("[tesla-mcp] notify skipped: invalid HTTPS destination");
+      return;
+    }
+    const authorization = env.NOTIFY_AUTH;
+    if (!authorization?.trim() || /[^\x20-\x7e]/.test(authorization)) {
+      console.error("[tesla-mcp] notify skipped: invalid or missing NOTIFY_AUTH");
       return;
     }
     const init: RequestInit = {
       method: "POST",
       headers: {
-        Authorization: authorization,
+        Authorization: authorization.trim(),
         "Content-Type": "application/json",
         "Idempotency-Key": `tesla-${event.id}`,
       },
-      body,
+      body: payload(event),
     };
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       const failure = await send(fetchFn, url, init);

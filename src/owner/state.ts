@@ -40,7 +40,7 @@ const MAX_PENDING_SIGN_INS = 100;
 const REAUTH_MESSAGE =
   "Tesla sign-in has expired or was revoked. Sign in again by opening /login on this server in a browser, " +
   "or get a new Tesla refresh token and set it with " +
-  "`npx wrangler secret put TESLA_BOOTSTRAP_REFRESH_TOKEN`; the next request uses it.";
+  "`npx wrangler secret put TESLA_BOOTSTRAP_REFRESH_TOKEN --config wrangler.owner.jsonc`; the next request uses it.";
 const NOT_CONNECTED_MESSAGE = "No Tesla account is connected yet.";
 
 export type LockSuccess = Extract<LockOutcome, { ok: true }> & { vehicleId: string };
@@ -697,7 +697,9 @@ export class OwnerState extends DurableObject<Env> {
         const vehicle = await this.resolveVehicle(input.vehicleId);
         vehicleId = vehicle.id;
         const result = await this.withToken((token) => this.fleet().wakeUp(token, vehicle.vin));
-        this.audit({ source: "tool", action: "wake", vehicleId, outcome: "ok", detail: `state ${result.state}` });
+        // Only known status codes belong in the audit log and webhook.
+        const state = ["online", "asleep", "offline"].includes(result.state) ? result.state : "unknown";
+        this.audit({ source: "tool", action: "wake", vehicleId, outcome: "ok", detail: `state ${state}` });
         return { ok: true as const, data: { vehicleId: vehicle.id, state: result.state } };
       } catch (error) {
         this.audit({ source: "tool", action: "wake", vehicleId, outcome: "error", detail: this.errorDetail(error) });

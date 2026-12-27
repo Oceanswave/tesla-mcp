@@ -276,25 +276,29 @@ created for the job):
 
 ## Command notifications (webhook)
 
-The server can POST one JSON message to a webhook of your choice for every audited command, in the background: a
-failed or slow send never blocks or fails the command. Reads are not audited, so they send nothing.
+Notifications are off by default. When enabled, the server sends a JSON POST for each selected audit row in the
+background. Slow or failed delivery leaves the command result unchanged. A read generates no command event, though
+a sign-in or refresh failure during a read can produce a system event.
 
-Set it up with a dry run first:
+### Test without waking a vehicle
 
-1. Store the secrets. `NOTIFY_AUTH` is the full `Authorization` header value, scheme included:
+1. Set `NOTIFY_DRY_RUN` to `"true"` in `vars` in the ignored `wrangler.owner.jsonc` and deploy with
+   `npx wrangler deploy --config wrangler.owner.jsonc --keep-vars`. No webhook secrets are needed for this step.
+2. Run `npx wrangler tail --config wrangler.owner.jsonc` and call `tesla_wake` with
+   `{"confirm": true, "dryRun": true}`. Check for a masked `dry_run` event. The tool skips Tesla and the
+   Worker logs the payload without contacting the webhook. Treat these logs as private.
+3. To enable delivery, choose a trusted HTTPS receiver. Its URL must have no embedded credentials or fragment.
+   Store the URL and the receiver's full `Authorization` header value, including the scheme, as separate secrets.
+   Use a dedicated credential for this receiver. Keep Tesla and MCP credentials separate.
 
    ```sh
-   npx wrangler secret put NOTIFY_URL
-   npx wrangler secret put NOTIFY_AUTH
+   npx wrangler secret put NOTIFY_URL --config wrangler.owner.jsonc
+   npx wrangler secret put NOTIFY_AUTH --config wrangler.owner.jsonc
    ```
 
-2. Set `NOTIFY_DRY_RUN` to `"true"` in `wrangler.jsonc` and deploy. Run a command and check `npx wrangler tail` for the
-   logged payload. A dry run logs the payload (never the URL or auth value) and sends nothing.
-3. Set `NOTIFY_DRY_RUN` back to `"false"` and deploy.
-4. Tell whoever runs the receiving webhook before the first live test.
-5. Run one real `tesla_wake` and confirm that one text arrives.
-
-Without `NOTIFY_URL` nothing is sent; with it but without `NOTIFY_AUTH`, nothing is sent and an error is logged.
+4. Set `NOTIFY_DRY_RUN` back to `"false"` and deploy again. Repeat the **tool** dry run to test live delivery
+   without waking the vehicle. Verify the event at the receiver. A missing or invalid secret prevents delivery.
+   To disable delivery, remove `NOTIFY_URL` with `npx wrangler secret delete NOTIFY_URL --config wrangler.owner.jsonc`.
 
 ### Payload
 
@@ -313,30 +317,28 @@ Without `NOTIFY_URL` nothing is sent; with it but without `NOTIFY_AUTH`, nothing
 }
 ```
 
-- `id` is the audit row's id; `action`, `outcome`, and `detail` are as `tesla_audit_recent` shows them, except that any
-  VIN or long id in `detail` (such as an energy site id) is cut to its last 4 characters.
-- `caller` is the audit source: `tool`, or `system` for the server's own events (`tokens_seeded`, `token_refresh`,
-  `browser_sign_in`). A read that seeds a new token, or finds that a refresh failed, can cause one of these.
-- `vehicle` is `…` and the last 4 characters of the Fleet vehicle id, or `null`.
-- `dangerous` says whether this is one of the dangerous commands from the [safety model](#safety-model), whether or not
-  it ran.
-- No tokens, full VINs or ids, locations, or command parameters are ever included.
+- `id` identifies the audit row. `action`, `outcome` and `detail` correspond to `tesla_audit_recent`.
+- `caller` is `tool` for a command or `system` for events such as `tokens_seeded`, `token_refresh` and `browser_sign_in`.
+- `vehicle` is `null` when no Fleet vehicle id is available. Vehicle and energy site ids show only their last
+  four characters. Short ids are hidden entirely. The payload omits tokens, full VINs, locations and command inputs.
+- `dangerous` indicates that the [safety model](#safety-model) gates the command, even if the server refused it.
 
-Requests carry `Authorization: <NOTIFY_AUTH>`, `Content-Type: application/json`, and `Idempotency-Key: tesla-<id>`,
-which is the same on a retry, so the receiver can drop duplicates. Each attempt times out after 5 seconds. A network
-error, a timeout, or a 5xx other than 504 is retried exactly once; a 504, a 4xx, or a redirect is not.
+The receiver should check the `Authorization` header and deduplicate by `Idempotency-Key` (`tesla-<id>`).
+Delivery is best effort. Each attempt has a five-second timeout. Network errors, timeouts and 5xx responses
+except 504 get one retry with the same key. The server never follows redirects or retries a 4xx or 504.
 
 ### Filters
 
-Optional comma-separated allow-lists, set in `vars` in `wrangler.jsonc`. A row must pass both:
+Optional comma-separated lists in `vars` in `wrangler.owner.jsonc` control routine delivery. Empty lists
+match all events. When both lists are set, both must match.
 
-- `NOTIFY_ACTIONS`: audit action names, such as `lock,wake,door_unlock` (see `tesla_audit_recent`; these are not tool
-  names). Empty: all.
-- `NOTIFY_OUTCOMES`: any of `ok`, `error`, `denied`. Empty: all.
+- `NOTIFY_ACTIONS` takes audit action names from `tesla_audit_recent`, for example `lock,wake,door_unlock`.
+- `NOTIFY_OUTCOMES` accepts `ok`, `error` and `denied`.
 
-Filters only narrow routine traffic: a refusal (outcome `denied`) always notifies. That covers a dangerous command
-the server refused and any command called without `confirm: true`. Dry-run tool calls are audited, so they notify
-too, with `detail` `dry_run`.
+An audited `denied` event always bypasses the filters. Examples include a missing confirmation, an invalid
+combination of command parameters and a refusal at the dangerous-command gate. A tool dry run produces an
+`ok` event with `detail` set to `dry_run`. Only the Worker setting `NOTIFY_DRY_RUN` suppresses delivery
+of every selected event while previewing the payloads in logs.
 
 ## Scopes
 

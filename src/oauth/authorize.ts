@@ -128,7 +128,7 @@ export async function handleAuthorize(
   if (!passphrase) {
     return message(
       "Approval is not configured",
-      "This server cannot approve MCP clients yet: the owner must set the OAUTH_ADMIN_PASSPHRASE secret (npx wrangler secret put OAUTH_ADMIN_PASSPHRASE).",
+      "This server cannot approve MCP clients yet: the owner must set the OAUTH_ADMIN_PASSPHRASE secret (npx wrangler secret put OAUTH_ADMIN_PASSPHRASE --config wrangler.owner.jsonc).",
       503,
     );
   }

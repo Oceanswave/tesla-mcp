@@ -1,7 +1,7 @@
 import type { OwnerState } from "./owner/state";
 import type { TeslaVcpSession } from "./tesla/vcp/session";
 
-/** Worker bindings. Vars come from wrangler.jsonc; secrets from
+/** Worker bindings. Deployment vars come from wrangler.owner.jsonc, secrets from
  * `wrangler secret put` (see .dev.vars.example). Secrets are optional in the
  * type because every consumer must fail closed when one is missing. */
 export interface Env {
@@ -27,7 +27,7 @@ export interface Env {
   /** "true" logs each webhook payload instead of sending it. */
   NOTIFY_DRY_RUN: string;
   /** Comma-separated audit actions and outcomes that notify; empty means all.
-   * A denied row notifies regardless. Set in wrangler.jsonc to use them. */
+   * A denied row notifies regardless. Set in wrangler.owner.jsonc to use them. */
   NOTIFY_ACTIONS?: string;
   NOTIFY_OUTCOMES?: string;
 

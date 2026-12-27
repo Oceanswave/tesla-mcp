@@ -100,6 +100,14 @@ describe("notifyAudit", () => {
     expect(JSON.parse(String(calls[1]?.init.body)).detail).toBe("rejected …0316");
   });
 
+  it("hides short site and vehicle ids and masks lower-case VINs", async () => {
+    const { calls, fetchFn } = endpoint();
+    await notifyAudit(configured(), fetchFn, event({ vehicleId: "1234", detail: "site 5678" }));
+    await notifyAudit(configured(), fetchFn, event({ detail: "rejected 5yj3e1ea7kf000316" }));
+    expect(JSON.parse(String(calls[0]?.init.body))).toMatchObject({ vehicle: "…", detail: "site …" });
+    expect(JSON.parse(String(calls[1]?.init.body)).detail).toBe("rejected …0316");
+  });
+
   it("leaves short status codes in the detail alone", async () => {
     const { calls, fetchFn } = endpoint(204);
     await notifyAudit(configured(), fetchFn, event({ detail: "reauth_required 401 attempts=4 http_503" }));
@@ -149,6 +157,30 @@ describe("notifyAudit", () => {
       await notifyAudit(configured({ NOTIFY_URL: "  " }), fetchFn, event());
       expect(calls).toHaveLength(0);
       expect(log).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      NOTIFY_URL.replace("https:", "http:"),
+      NOTIFY_URL.replace("https://", "https://user@"),
+      NOTIFY_URL.replace("https://", "https:///"),
+      `${NOTIFY_URL}#private`,
+      `${NOTIFY_URL}\nprivate`,
+      "https://[invalid",
+      "relative/private-path",
+    ])("refuses unsafe webhook destinations without logging their values (%#)", async (url) => {
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      const { calls, fetchFn } = endpoint();
+      await notifyAudit(configured({ NOTIFY_URL: url }), fetchFn, event());
+      expect(calls).toHaveLength(0);
+      expect(error.mock.calls).toEqual([["[tesla-mcp] notify skipped: invalid HTTPS destination"]]);
+    });
+
+    it("refuses invalid authorization headers without logging the value", async () => {
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      const { calls, fetchFn } = endpoint();
+      await notifyAudit(configured({ NOTIFY_AUTH: `${NOTIFY_AUTH}\r\nX-Other: test` }), fetchFn, event());
+      expect(calls).toHaveLength(0);
+      expect(error.mock.calls).toEqual([["[tesla-mcp] notify skipped: invalid or missing NOTIFY_AUTH"]]);
     });
 
     it("fails closed when the auth value is missing", async () => {
@@ -281,6 +313,15 @@ describe("notifyAudit", () => {
       expect(header(1, "Idempotency-Key")).toBe("tesla-42");
     });
 
+    it("keeps transport error names out of logs", async () => {
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      const failure = new Error();
+      failure.name = NOTIFY_URL + NOTIFY_AUTH;
+      const { fetchFn } = endpoint(failure, 204);
+      await notifyAudit(configured(), fetchFn, event());
+      expect(error.mock.calls).toEqual([["[tesla-mcp] notify attempt 1 failed for audit 42: network_error"]]);
+    });
+
     it("never logs the URL or auth value, even when the error names them", async () => {
       const error = vi.spyOn(console, "error").mockImplementation(() => {});
       const { fetchFn } = endpoint(new TypeError(`failed ${NOTIFY_URL} with ${NOTIFY_AUTH}`));
@@ -352,6 +393,17 @@ describe("OwnerState notifications", () => {
     const id = String(posts[0]?.payload.id);
     expect(id).toMatch(/^\d+$/);
     expect(posts[0]?.idempotencyKey).toBe(`tesla-${id}`);
+  });
+
+  it("never puts unexpected wake response text into an audit or webhook", async () => {
+    const tesla = new FakeTesla();
+    Object.assign(tesla, { state: "unexpected private text" });
+    const posts = installWebhook(tesla);
+    const owner = await ownerWith({ NOTIFY_ACTIONS: "wake" });
+    expect(await owner.wake({})).toMatchObject({ ok: true });
+    await delivered(posts, 1);
+    expect(posts[0]?.payload.detail).toBe("state unknown");
+    expect((await owner.auditRecent(1))[0]?.detail).toBe("state unknown");
   });
 
   it("gives each audit row its own id", async () => {
@@ -463,6 +515,66 @@ describe("OwnerState notifications", () => {
       { action: "set_sentry_mode", outcome: "denied", dangerous: true, detail: "dangerous_disabled" },
       { action: "share_invite_create", outcome: "denied", dangerous: true, detail: "dangerous_disabled" },
     ]);
+  });
+
+  it("flags parental control and invite denials without exposing either input", async () => {
+    const tesla = new FakeTesla();
+    const posts = installWebhook(tesla);
+    const owner = await ownerWith({ NOTIFY_OUTCOMES: "ok" });
+    const code = crypto.randomUUID();
+    await owner.signedVehicleCommand({ command: "parental_controls_activate", params: { pin: "9876" } });
+    await owner.fleetEndpoint("share_invite_redeem", { params: { code } });
+    await delivered(posts, 2);
+    expect(posts.map(({ payload }) => payload)).toMatchObject([
+      { action: "parental_controls_activate", outcome: "denied", dangerous: true, detail: "dangerous_disabled" },
+      { action: "share_invite_redeem", outcome: "denied", dangerous: true, detail: "dangerous_disabled" },
+    ]);
+    expect(posts.some(({ raw }) => raw.includes(code))).toBe(false);
+    expect(tesla.requests).toHaveLength(0);
+  });
+
+  it("keeps invitation and car refusal text private on the error path", async () => {
+    const tesla = new FakeTesla();
+    const posts = installWebhook(tesla);
+    const code = crypto.randomUUID();
+    const owner = await ownerWith({ NOTIFY_OUTCOMES: "error" });
+    await runInDurableObject(owner, (instance: OwnerState) => {
+      Object.assign(instance, { env: notifyVars({ NOTIFY_OUTCOMES: "error", DANGEROUS_COMMANDS_ENABLED: "true" }) });
+    });
+    tesla.respond("POST", "/api/1/invitations/redeem", { result: false, reason: code });
+    expect(await owner.fleetEndpoint("share_invite_redeem", { params: { code } })).toMatchObject({ ok: false });
+    tesla.car.behaviors = [{ kind: "carserver_error", reason: "private_car_reason" }];
+    expect(
+      await owner.signedVehicleCommand({ command: "parental_controls_activate", params: { pin: "9876" } }),
+    ).toMatchObject({ ok: false });
+    await delivered(posts, 2);
+    expect(posts.map(({ payload }) => payload)).toMatchObject([
+      { action: "share_invite_redeem", detail: "command_rejected", dangerous: true },
+      { action: "parental_controls_activate", detail: expect.stringContaining("command_rejected"), dangerous: true },
+    ]);
+    for (const post of posts) {
+      expect(post.raw.includes(code)).toBe(false);
+      expect(post.raw).not.toContain("private_car_reason");
+      expect(post.payload.detail).not.toContain("9876");
+    }
+  });
+
+  it("notifies on cross-field denials even for a simulated call, without invoking Tesla", async () => {
+    const tesla = new FakeTesla();
+    const posts = installWebhook(tesla);
+    const { client, owner } = await connect();
+    await runInDurableObject(owner, (instance: OwnerState) => {
+      Object.assign(instance, { env: notifyVars({ NOTIFY_OUTCOMES: "ok", NOTIFY_ACTIONS: "wake" }) });
+    });
+    const reply = (await client.callTool({
+      name: "tesla_energy_set_grid_import_export",
+      arguments: { confirm: true, dryRun: true },
+    })) as ToolResult;
+    expect(reply.structuredContent?.error).toBe("invalid_request");
+    await delivered(posts, 1);
+    expect(posts[0]?.payload).toMatchObject({ outcome: "denied", detail: "invalid_request", dangerous: false });
+    expect(tesla.requests).toHaveLength(0);
+    await client.close();
   });
 
   it("tells Sentry Mode on from off by its parameters", async () => {
