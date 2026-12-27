@@ -71,6 +71,12 @@ describe("signed command parameters are checked before anything is built", () =>
     rejects("set_temps", { driver_temp_celsius: 20, passenger_temp_celsius: Number.NaN }, "passenger_temp_celsius");
     rejects("adjust_volume", { volume: 11 }, "volume");
     rejects("speed_limit_set_limit", { limit_mph: 49 }, "limit_mph");
+    rejects("parental_controls_set_speed_limit", { limit_mph: 121 }, "limit_mph");
+    rejects("parental_controls_set_speed_limit", { limit_mph: Number.NaN }, "limit_mph");
+    rejects("parental_controls_enable_setting", { setting: "invalid", enable: true }, "setting");
+    rejects("parental_controls_enable_setting", { setting: "curfew", enable: "false" }, "enable");
+    rejects("parental_controls_activate", { pin: "12" }, "pin");
+    rejects("parental_controls_deactivate", { pin: 1234 }, "pin");
     rejects("set_scheduled_charging", { enabled: true, time_minutes: 1440 }, "time_minutes");
     rejects("schedule_software_update", { offset_seconds: -1 }, "offset_seconds");
     rejects("trigger_homelink", { latitude: 91, longitude: 0 }, "latitude");

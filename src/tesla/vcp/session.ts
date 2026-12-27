@@ -7,12 +7,14 @@
 import { DurableObject } from "cloudflare:workers";
 import { bytesFromBase64, bytesToBase64, constantTimeEqual, random16 } from "../../bytes";
 import type { Env } from "../../env";
-import { defaultFetch, type FetchFn, fetchUpstream, readBoundedText } from "../http";
+import { USER_AGENT } from "../../version";
+import { defaultFetch, type FetchFn, fetchUpstream, mobileAccessDisabled, readBoundedText } from "../http";
 import {
   decryptAesGcmResponse,
   deriveSessionInfoKey,
   deriveSessionKey,
   deriveSigningKey,
+  encryptCommandParameters,
   hmacSha256,
   importVcpPrivateKey,
   sha256Digest,
@@ -39,6 +41,7 @@ import {
   responseRequestHash,
   SIGNED_COMMANDS,
   type SignedCommandName,
+  splitCommandParameters,
   VCSEC_INFORMATION,
   type VcpDomain,
   validVIN,
@@ -53,7 +56,6 @@ const MAX_HANDSHAKE_ATTEMPTS = 3;
 // attempts so one request cannot loop while a vehicle subsystem stays busy.
 const MAX_COMMAND_ATTEMPTS = 3;
 const COMMAND_RETRY_INTERVAL_MS = 1_000;
-const USER_AGENT = "tesla-mcp/0.1 (+https://github.com/Oceanswave/tesla-mcp)";
 
 const KEY_FAULTS = new Set<number>([MESSAGE_FAULT.UNKNOWN_KEY_ID, MESSAGE_FAULT.INACTIVE_KEY]);
 const STALE_SESSION_FAULTS = new Set<number>([
@@ -91,6 +93,11 @@ export type VcpErrorCode =
   | "unauthorized"
   | "forbidden"
   | "remote_access_required"
+  | "payment_required"
+  | "incorrect_region"
+  | "account_locked"
+  | "precondition_failed"
+  | "not_supported"
   | "vehicle_unavailable"
   | "rate_limited"
   | "session_unavailable"
@@ -122,11 +129,11 @@ export type SignedCommandRequest = {
 };
 
 export type SignedCommandResult =
-  | { ok: true }
-  | { ok: false; error: { code: VcpErrorCode; retryable: boolean; stage: string; reason?: string } };
+  { ok: true } | { ok: false; error: { code: VcpErrorCode; retryable: boolean; stage: string; reason?: string } };
 
 type Session = {
-  responseEncryptionKey: Uint8Array;
+  encryptionKey: Uint8Array;
+  detached: boolean;
   signingKey: Uint8Array;
   epoch: Uint8Array;
   counter: number;
@@ -148,15 +155,29 @@ function delay(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
-function upstreamError(status: number): VcpError {
+async function upstreamError(response: Response): Promise<VcpError> {
+  const { status } = response;
   const stage = `upstream_http_${status}`;
-  if (status === 401) return new VcpError("unauthorized", false, stage);
+  if (status === 401)
+    return new VcpError(
+      (await mobileAccessDisabled(response)) ? "remote_access_required" : "unauthorized",
+      false,
+      stage,
+    );
+  await response.body?.cancel().catch(() => {});
+  if (status === 400) return new VcpError("invalid_request", false, stage);
+  if (status === 402) return new VcpError("payment_required", false, stage);
   if (status === 403) return new VcpError("forbidden", false, stage);
   // Fleet answers 408 when the vehicle (or the addressed subsystem) did not
   // respond: asleep, offline, or still booting after a wake.
   if (status === 408) return new VcpError("vehicle_unavailable", true, stage);
-  if (status === 422) return new VcpError("pairing_required", false, stage);
-  if (status === 429) return new VcpError("rate_limited", true, stage);
+  if (status === 412) return new VcpError("precondition_failed", false, stage);
+  if (status === 421) return new VcpError("incorrect_region", false, stage);
+  // vehicle-command's HTTP connector treats 422 as protocol unsupported.
+  // Never downgrade to an unsigned command.
+  if (status === 422) return new VcpError("not_supported", false, stage);
+  if (status === 423) return new VcpError("account_locked", false, stage);
+  if (status === 429) return new VcpError("rate_limited", false, stage);
   return new VcpError("service_unavailable", status >= 500, stage);
 }
 
@@ -269,6 +290,7 @@ export class TeslaVcpCore {
       this.sessions.delete(domain);
       throw new VcpError("session_unavailable", false, "expiry_range");
     }
+    const detached = session.detached ? splitCommandParameters(payload) : undefined;
     const metadata = encodeCommandMetadata({
       vin,
       epoch: session.epoch,
@@ -276,15 +298,29 @@ export class TeslaVcpCore {
       counter: session.counter,
       domain,
       flags: spec.flags,
+      prefix: detached?.prefix,
     });
-    const tag = await hmacSha256(session.signingKey, metadata, new Uint8Array([0xff]), payload);
+    const end = new Uint8Array([0xff]);
+    // A fresh independent 96-bit nonce for every send, including explicit
+    // retries. Never resend in the clear after a detached encryption failure.
+    const protection = detached ? { prefix: detached.prefix, nonce: this.checkedRandom16().slice(0, 12) } : undefined;
+    const { ciphertext, tag } =
+      detached && protection
+        ? await encryptCommandParameters(
+            session.encryptionKey,
+            protection.nonce,
+            detached.parameters,
+            await sha256Digest(metadata, end),
+          )
+        : { ciphertext: payload, tag: await hmacSha256(session.signingKey, metadata, end, payload) };
     const uuid = this.checkedRandom16();
     const key = await this.keyMaterial();
     const envelope = buildSignedCommand({
       publicKey: key.publicKey,
       routingAddress: this.routingAddress,
       uuid,
-      payload,
+      payload: ciphertext,
+      detached: protection,
       epoch: session.epoch,
       counter: session.counter,
       expiresAt,
@@ -298,14 +334,7 @@ export class TeslaVcpCore {
       encodedResponse = await this.postSignedCommand(vin, accessToken, envelope);
     } catch (error) {
       // These HTTP answers prove Fleet did not forward the command.
-      if (
-        error instanceof VcpError &&
-        (error.code === "unauthorized" ||
-          error.code === "forbidden" ||
-          error.code === "pairing_required" ||
-          error.code === "rate_limited" ||
-          error.code === "vehicle_unavailable")
-      ) {
+      if (error instanceof VcpError && error.code !== "service_unavailable") {
         throw error;
       }
       // Network failures, timeouts, 5xx, and malformed bodies can occur after
@@ -346,13 +375,13 @@ export class TeslaVcpCore {
             domain: response.fromDomain,
             counter: response.responseCounter,
             flags: response.flags,
-            requestHash: responseRequestHash(domain, tag),
+            requestHash: responseRequestHash(domain, tag, session.detached),
             fault: response.fault,
           }),
           new Uint8Array([0xff]),
         );
         responsePayload = await decryptAesGcmResponse(
-          session.responseEncryptionKey,
+          session.encryptionKey,
           response.responseNonce,
           responsePayload,
           response.responseTag,
@@ -538,7 +567,10 @@ export class TeslaVcpCore {
         }
         const now = this.now();
         const session: Session = {
-          responseEncryptionKey: sessionKey.slice(),
+          encryptionKey: sessionKey.slice(),
+          // Only infotainment advertises detached encryption in Tesla's
+          // protocol. The authenticated SessionInfo is authoritative.
+          detached: domain === DOMAIN_INFOTAINMENT && info.supportsDetached,
           signingKey: await deriveSigningKey(sessionKey),
           epoch: info.epoch.slice(),
           counter: info.counter,
@@ -580,8 +612,7 @@ export class TeslaVcpCore {
       throw new VcpError("service_unavailable", true, "upstream_transport");
     }
     if (response.status !== 200) {
-      await response.body?.cancel().catch(() => {});
-      throw upstreamError(response.status);
+      throw await upstreamError(response);
     }
     let text: string;
     try {

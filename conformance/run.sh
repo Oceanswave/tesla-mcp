@@ -7,9 +7,9 @@
 # Usage: bash conformance/run.sh   (needs git and Go on PATH)
 set -euo pipefail
 
-# vehicle-command v0.4.1. Bump deliberately, together with any vector changes.
+# vehicle-command after v0.4.1, including parental controls. Bump deliberately, together with any vector changes.
 VEHICLE_COMMAND_REPO="https://github.com/teslamotors/vehicle-command"
-VEHICLE_COMMAND_SHA="49977a18fd68567501d59e16a6c9e4a8b9348544"
+VEHICLE_COMMAND_SHA="c5bdbc35ed54bd62d68b0db997c189b6fdffbf2f"
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 signer_test="$root/conformance/go/tesla_mcp_conformance_test.go"

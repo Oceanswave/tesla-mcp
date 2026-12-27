@@ -118,6 +118,38 @@ describe("MCP over the real /mcp handler", () => {
     await client.close();
   });
 
+  it("never claims a car is locked or polls again after readback is rate limited", async () => {
+    const tesla = new FakeTesla();
+    tesla.install();
+    tesla.fleetOverrides.push({ path: /\/vehicle_data$/, status: 429 });
+    const { client, owner } = await connect();
+    const reply = (await client.callTool({ name: "tesla_lock", arguments: { confirm: true } })) as ToolResult;
+    expect(reply.structuredContent).toMatchObject({
+      locked: null,
+      confirmed: false,
+      detail: "accepted_unconfirmed",
+      attempts: 1,
+    });
+    expect(reply.structuredContent?.summary).toMatch(/lock state is unknown/);
+    expect((await owner.auditRecent(1))[0]?.detail).toMatch(/^accepted_unconfirmed/);
+    expect(tesla.fleetRequests.filter((r) => r.path.endsWith("/vehicle_data"))).toHaveLength(1);
+    expect(tesla.car.commands).toBe(1);
+    await client.close();
+  });
+
+  it("stops before polling or locking when wake is refused", async () => {
+    const tesla = new FakeTesla();
+    tesla.state = "asleep";
+    tesla.install();
+    tesla.fleetOverrides.push({ path: /\/wake_up$/, status: 423 });
+    const { client } = await connect();
+    const reply = (await client.callTool({ name: "tesla_lock", arguments: { confirm: true } })) as ToolResult;
+    expect(reply.structuredContent?.error).toBe("account_locked");
+    expect(tesla.fleetRequests.at(-1)?.path).toMatch(/\/wake_up$/);
+    expect(tesla.car.commands).toBe(0);
+    await client.close();
+  });
+
   it("wakes an asleep car, waits for it, locks, and reads the lock state back", async () => {
     const tesla = new FakeTesla();
     tesla.state = "asleep";

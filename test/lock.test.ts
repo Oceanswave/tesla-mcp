@@ -159,6 +159,51 @@ describe("lockWithRetry", () => {
     expect(calls.lock).toBeLessThan(LOCK_POLICY.maxAttempts);
   });
 
+  it.each(["asleep", "online"])("never wakes or sends the first lock after a slow %s lookup", async (state) => {
+    const { d, calls } = deps({ states: [state], locks: [ok], latencyMs: 1000 });
+    const result = await lockWithRetry(d, { ...LOCK_POLICY, budgetMs: 1000 });
+    expect(result).toMatchObject({ ok: false, woke: false, attempts: 0 });
+    expect(calls).toMatchObject({ lock: 0, wake: 0, state: 1 });
+  });
+
+  it("does not start a state poll at the exact deadline", async () => {
+    const { d, calls } = deps({ states: ["asleep", "online"], locks: [ok] });
+    expect(await lockWithRetry(d, { ...LOCK_POLICY, budgetMs: 2000 })).toMatchObject({
+      ok: false,
+      attempts: 0,
+      woke: true,
+    });
+    expect(calls).toMatchObject({ lock: 0, wake: 1, state: 1, clock: 2000 });
+  });
+
+  it("starts no readback after a lock that took the entire budget", async () => {
+    const { d, calls } = deps({ states: ["online"], locks: [ok], locked: true, latencyMs: 1000 });
+    expect(await lockWithRetry(d, { ...LOCK_POLICY, budgetMs: 2000 }, { confirmLocked: true })).toMatchObject({
+      ok: true,
+      confirmed: false,
+    });
+    expect(calls.isLocked).toBe(0);
+  });
+
+  it("preserves a definite unlocked reading across later unavailable polls", async () => {
+    const { d, calls } = deps({ states: ["online"], locks: [ok], locked: [false, null, null, null] });
+    expect(await lockWithRetry(d, { ...LOCK_POLICY, maxAttempts: 1 }, { confirmLocked: true })).toMatchObject({
+      ok: false,
+      code: "still_unlocked",
+    });
+    expect(calls.isLocked).toBe(4);
+  });
+
+  it("does not resend an unknown lock while the next status poll would exceed the budget", async () => {
+    const { d, calls } = deps({ states: ["online"], locks: [fail("status_unknown"), ok], locked: [null, false] });
+    expect(await lockWithRetry(d, { ...LOCK_POLICY, budgetMs: 1000 })).toMatchObject({
+      ok: false,
+      code: "status_unknown",
+      attempts: 1,
+    });
+    expect(calls).toMatchObject({ lock: 1, isLocked: 1, slept: 0 });
+  });
+
   it("reads the lock state back when asked and reports it confirmed", async () => {
     const { d, calls } = deps({ states: ["online"], locks: [ok], locked: [false, true] });
     expect(await lockWithRetry(d, LOCK_POLICY, { confirmLocked: true })).toEqual({

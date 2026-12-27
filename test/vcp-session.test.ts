@@ -161,7 +161,13 @@ describe("VCSEC session against a simulated vehicle", () => {
     );
 
     for (const [status, code] of [
+      [400, "invalid_request"],
       [401, "unauthorized"],
+      [402, "payment_required"],
+      [412, "precondition_failed"],
+      [421, "incorrect_region"],
+      [422, "not_supported"],
+      [423, "account_locked"],
       [429, "rate_limited"],
       [500, "status_unknown"],
     ] as const) {
@@ -171,6 +177,17 @@ describe("VCSEC session against a simulated vehicle", () => {
         code,
       );
     }
+  });
+
+  it("does not repeat a handshake that was rate limited", async () => {
+    const tesla = new FakeTesla();
+    const sleeps: number[] = [];
+    tesla.fleetOverrides.push({ path: /\/signed_command$/, status: 429 });
+    expect(
+      await codeOf(coreFor(tesla, sleeps).command({ vin: tesla.vin, accessToken: TOKEN, command: "door_lock" })),
+    ).toBe("rate_limited");
+    expect(tesla.requests).toHaveLength(1);
+    expect(sleeps).toHaveLength(0);
   });
 
   it("refuses invalid requests before contacting Tesla", async () => {

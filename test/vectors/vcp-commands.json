@@ -623,6 +623,110 @@
       "payload": "1203fa0400"
     },
     {
+      "id": "parental_controls_activate",
+      "command": "parental_controls_activate",
+      "params": {
+        "pin": "0123"
+      },
+      "domain": 3,
+      "payload": "120bfa06080801120430313233"
+    },
+    {
+      "id": "parental_controls_deactivate",
+      "command": "parental_controls_deactivate",
+      "params": {
+        "pin": "0123"
+      },
+      "domain": 3,
+      "payload": "1209fa0606120430313233"
+    },
+    {
+      "id": "parental_controls_clear_pin_admin",
+      "command": "parental_controls_clear_pin_admin",
+      "params": {},
+      "domain": 3,
+      "payload": "1203f20600"
+    },
+    {
+      "id": "parental_controls_set_speed_limit",
+      "command": "parental_controls_set_speed_limit",
+      "params": {
+        "limit_mph": 65.5
+      },
+      "domain": 3,
+      "payload": "120c8a0709090000000000605040"
+    },
+    {
+      "id": "parental_controls_enable_setting_speed_limit",
+      "command": "parental_controls_enable_setting",
+      "params": {
+        "setting": "speed_limit",
+        "enable": false
+      },
+      "domain": 3,
+      "payload": "1203820700"
+    },
+    {
+      "id": "parental_controls_enable_setting_acceleration",
+      "command": "parental_controls_enable_setting",
+      "params": {
+        "setting": "acceleration",
+        "enable": true
+      },
+      "domain": 3,
+      "payload": "120782070408011001"
+    },
+    {
+      "id": "parental_controls_enable_setting_safety_features",
+      "command": "parental_controls_enable_setting",
+      "params": {
+        "setting": "safety_features",
+        "enable": false
+      },
+      "domain": 3,
+      "payload": "12058207020802"
+    },
+    {
+      "id": "parental_controls_enable_setting_curfew",
+      "command": "parental_controls_enable_setting",
+      "params": {
+        "setting": "curfew",
+        "enable": true
+      },
+      "domain": 3,
+      "payload": "120782070408031001"
+    },
+    {
+      "id": "parental_controls_enable_setting_browser_blocked",
+      "command": "parental_controls_enable_setting",
+      "params": {
+        "setting": "browser_blocked",
+        "enable": false
+      },
+      "domain": 3,
+      "payload": "12058207020804"
+    },
+    {
+      "id": "parental_controls_enable_setting_theater_blocked",
+      "command": "parental_controls_enable_setting",
+      "params": {
+        "setting": "theater_blocked",
+        "enable": true
+      },
+      "domain": 3,
+      "payload": "120782070408051001"
+    },
+    {
+      "id": "parental_controls_enable_setting_arcade_blocked",
+      "command": "parental_controls_enable_setting",
+      "params": {
+        "setting": "arcade_blocked",
+        "enable": true
+      },
+      "domain": 3,
+      "payload": "120782070408061001"
+    },
+    {
       "id": "guest_mode_on",
       "command": "guest_mode",
       "params": {

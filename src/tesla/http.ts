@@ -10,13 +10,13 @@ export class BoundedResponseError extends Error {
 /** Stream a response through a hard byte ceiling. Checking Content-Length
  * alone (or byteLength after response.text()) still lets an upstream omit or
  * lie about the header and make the Worker buffer an unbounded body. */
-export async function readBoundedText(response: Response, maximumBytes: number): Promise<string> {
+export async function readBoundedBytes(response: Response, maximumBytes: number): Promise<Uint8Array> {
   const declared = response.headers.get("Content-Length");
   if (declared !== null && (!/^\d+$/.test(declared) || Number(declared) > maximumBytes)) {
     await response.body?.cancel().catch(() => {});
     throw new BoundedResponseError(/^\d+$/.test(declared) ? "too_large" : "invalid_length");
   }
-  if (!response.body) return "";
+  if (!response.body) return new Uint8Array();
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -40,7 +40,21 @@ export async function readBoundedText(response: Response, maximumBytes: number):
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return new TextDecoder().decode(bytes);
+  return bytes;
+}
+
+export async function readBoundedText(response: Response, maximumBytes: number): Promise<string> {
+  return new TextDecoder().decode(await readBoundedBytes(response, maximumBytes));
+}
+
+/** Tesla also uses 401 for a car with mobile access turned off. A token
+ * refresh cannot fix that. Never propagate the body or a description. */
+export async function mobileAccessDisabled(response: Response): Promise<boolean> {
+  try {
+    return JSON.parse(await readBoundedText(response, 8192))?.error === "mobile_access_disabled";
+  } catch {
+    return false;
+  }
 }
 
 export type FetchFn = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;

@@ -1,5 +1,6 @@
 node_modules/
 .wrangler/
+wrangler.owner.jsonc
 dist/
 .dev.vars
 .dev.vars.*

@@ -54,6 +54,9 @@ export const CALENDAR_PERIODS = ["day", "week", "month", "year", "lifetime"] as 
 export const OPERATION_MODES = ["self_consumption", "autonomous"] as const;
 export const EXPORT_RULES = ["pv_only", "battery_ok", "never"] as const;
 export const BOOMBOX_SOUNDS = { fart: 0, locate_ping: 2000 } as const;
+export const WHEEL_HEAT_LEVELS = { off: 0, low: 1, high: 3 } as const;
+export const INVOICE_ID = /^[A-Za-z0-9_-]{1,256}$/;
+export const INVITATION_CODE = /^[A-Za-z0-9_-]{1,256}$/;
 
 export type EndpointTarget = "vehicle" | "energy_site" | "account";
 
@@ -69,6 +72,15 @@ export type FleetRequest = {
   method: "GET" | "POST" | "DELETE";
   path: string;
   body?: Record<string, unknown>;
+  format?: "pdf" | ChargingPage;
+};
+
+export type ChargingPage = {
+  kind: "charging_history";
+  page: number;
+  size: number;
+  sortBy?: "chargeStartDateTime" | "totalEnergyDispensed";
+  direction: "ASC" | "DESC";
 };
 
 export type FleetEndpoint = {
@@ -98,7 +110,7 @@ function id(value: string | undefined, name: string): string {
 }
 
 function vehiclePath(context: EndpointContext, suffix = ""): string {
-  return `/api/1/vehicles/${id(context.vehicleId, "vehicle_id")}${suffix}`;
+  return `/api/1/vehicles/${vin(context)}${suffix}`;
 }
 
 function sitePath(context: EndpointContext, suffix: string): string {
@@ -111,7 +123,7 @@ function vin(context: EndpointContext): string {
   return value;
 }
 
-function query(path: string, values: Record<string, string | number | undefined>): string {
+function query(path: string, values: Record<string, string | number | boolean | undefined>): string {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(values)) if (value !== undefined) search.set(key, String(value));
   const text = search.toString();
@@ -171,6 +183,16 @@ function bool(params: EndpointContext["params"], name: string): boolean {
   return value;
 }
 
+function pageQuery(params: EndpointContext["params"], max: number) {
+  return { page: optionalInteger(params, "page", 1, 10_000), per_page: optionalInteger(params, "per_page", 1, max) };
+}
+
+function visitId(params: EndpointContext["params"]): string {
+  return typeof params.service_visit_id === "number"
+    ? String(requiredInteger(params, "service_visit_id", 1, Number.MAX_SAFE_INTEGER))
+    : requiredString(params, "service_visit_id", /^[1-9]\d{0,19}$/);
+}
+
 // RFC 3339 timestamps with an explicit offset, as Tesla's history endpoints
 // expect (for example 2026-01-01T00:00:00-08:00).
 const RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?(Z|[+-]\d{2}:\d{2})$/;
@@ -181,12 +203,45 @@ function calendarHistory(kind: "energy" | "backup") {
     method: "GET",
     path: query(sitePath(context, "/calendar_history"), {
       kind,
-      period: kind === "energy" ? oneOf(context.params, "period", CALENDAR_PERIODS) : undefined,
-      start_date: optionalString(context.params, "start_date", RFC3339),
-      end_date: optionalString(context.params, "end_date", RFC3339),
-      time_zone: optionalString(context.params, "time_zone", TIME_ZONE),
+      period: oneOf(context.params, "period", CALENDAR_PERIODS),
+      ...historyWindow(context.params),
     }),
   });
+}
+
+function historyWindow(params: EndpointContext["params"]) {
+  const start_date = requiredString(params, "start_date", RFC3339);
+  const end_date = requiredString(params, "end_date", RFC3339);
+  if (!(Date.parse(start_date) < Date.parse(end_date))) throw new EndpointParamError("end_date");
+  return { start_date, end_date, time_zone: requiredString(params, "time_zone", TIME_ZONE) };
+}
+
+/** Live Fleet requires both date bounds to honor either one. It can
+ * reject the documented sort parameters, so order the requested page
+ * locally and keep the upstream pagination intact. */
+function chargingHistory(context: EndpointContext): FleetRequest {
+  const { params } = context;
+  let startTime = optionalString(params, "start_time", RFC3339);
+  let endTime = optionalString(params, "end_time", RFC3339);
+  if (startTime || endTime) {
+    startTime ??= "1970-01-01T00:00:00Z";
+    endTime ??= new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+    if (!(Date.parse(startTime) < Date.parse(endTime))) throw new EndpointParamError("end_time");
+  }
+  const page = optionalInteger(params, "page", 1, 10_000) ?? 1;
+  const size = optionalInteger(params, "page_size", 1, 50) ?? 50;
+  const sortBy =
+    params.sort_by === undefined
+      ? params.sort_order === undefined
+        ? undefined
+        : "chargeStartDateTime"
+      : oneOf(params, "sort_by", ["chargeStartDateTime", "totalEnergyDispensed"] as const);
+  const direction = params.sort_order === undefined ? "DESC" : oneOf(params, "sort_order", ["ASC", "DESC"] as const);
+  return {
+    method: "GET",
+    path: query("/api/1/dx/charging/history", { vin: vin(context), startTime, endTime, pageNo: page, pageSize: size }),
+    format: { kind: "charging_history", page, size, sortBy, direction },
+  };
 }
 
 function vehicleData(context: EndpointContext): FleetRequest {
@@ -250,6 +305,7 @@ const MAX_TARIFF_BYTES = 32_768;
 export const FLEET_ENDPOINTS = {
   // Vehicle data. None of these wake the car: Fleet answers 408 while it is
   // asleep, and vehicle_data_cached never contacts it.
+  vehicle_info: get("vehicle", VEHICLE_READ, (context) => vehiclePath(context)),
   vehicle_data: {
     target: "vehicle",
     // location_data additionally needs vehicle_location.
@@ -258,13 +314,32 @@ export const FLEET_ENDPOINTS = {
     build: vehicleData,
   },
   vehicle_data_cached: get("vehicle", VEHICLE_READ, (context) => vehiclePath(context, "/vehicle_data_cached")),
-  mobile_enabled: get("vehicle", VEHICLE_READ, (context) => vehiclePath(context, "/mobile_enabled")),
-  nearby_charging_sites: get("vehicle", VEHICLE_READ, (context) => vehiclePath(context, "/nearby_charging_sites")),
+  mobile_enabled: get("vehicle", ["vehicle_cmds"], (context) => vehiclePath(context, "/mobile_enabled")),
+  nearby_charging_sites: get("vehicle", VEHICLE_READ, (context) =>
+    query(vehiclePath(context, "/nearby_charging_sites"), {
+      count: optionalInteger(context.params, "count", 1, 100),
+      radius: optionalInteger(context.params, "radius", 1, 1000),
+      detail: context.params.detail === undefined ? undefined : bool(context.params, "detail"),
+    }),
+  ),
   recent_alerts: get("vehicle", VEHICLE_READ, (context) => vehiclePath(context, "/recent_alerts")),
-  release_notes: get("vehicle", VEHICLE_READ, (context) => vehiclePath(context, "/release_notes")),
+  release_notes: get("vehicle", VEHICLE_READ, (context) =>
+    query(vehiclePath(context, "/release_notes"), {
+      staged: context.params.staged === undefined ? undefined : bool(context.params, "staged"),
+      language: optionalInteger(context.params, "language", 0, 65535),
+    }),
+  ),
   service_data: get("vehicle", VEHICLE_READ, (context) => vehiclePath(context, "/service_data")),
+  service_history: get("vehicle", VEHICLE_READ, (context) =>
+    query(vehiclePath(context, "/service_history"), pageQuery(context.params, 50)),
+  ),
+  service_history_visit: get("vehicle", VEHICLE_READ, (context) =>
+    vehiclePath(context, `/service_history/${visitId(context.params)}`),
+  ),
   drivers: get("vehicle", VEHICLE_READ, (context) => vehiclePath(context, "/drivers")),
-  share_invites: get("vehicle", VEHICLE_READ, (context) => vehiclePath(context, "/invitations")),
+  share_invites: get("vehicle", VEHICLE_READ, (context) =>
+    query(vehiclePath(context, "/invitations"), pageQuery(context.params, 25)),
+  ),
   fleet_telemetry_config: get("vehicle", VEHICLE_READ, (context) => vehiclePath(context, "/fleet_telemetry_config")),
   fleet_telemetry_errors: get("vehicle", VEHICLE_READ, (context) => vehiclePath(context, "/fleet_telemetry_errors")),
   // A POST that only reads: Tesla takes the VINs in the body.
@@ -290,17 +365,17 @@ export const FLEET_ENDPOINTS = {
     target: "vehicle",
     scopes: ["vehicle_charging_cmds"],
     mutates: false,
-    build: (context) => ({
+    build: chargingHistory,
+  },
+
+  charging_invoice: {
+    target: "account",
+    scopes: ["vehicle_charging_cmds"],
+    mutates: false,
+    build: ({ params }) => ({
       method: "GET",
-      path: query("/api/1/dx/charging/history", {
-        vin: vin(context),
-        startTime: optionalString(context.params, "start_time", RFC3339),
-        endTime: optionalString(context.params, "end_time", RFC3339),
-        pageNo: optionalInteger(context.params, "page", 1, 10_000),
-        pageSize: optionalInteger(context.params, "page_size", 1, 50),
-        sortBy: optionalString(context.params, "sort_by", /^(chargeStartDateTime|totalEnergyDispensed)$/),
-        sortOrder: optionalString(context.params, "sort_order", /^(ASC|DESC)$/),
-      }),
+      path: `/api/1/dx/charging/invoice/${requiredString(params, "content_id", INVOICE_ID)}`,
+      format: "pdf",
     }),
   },
 
@@ -322,6 +397,17 @@ export const FLEET_ENDPOINTS = {
     mutates: true,
     dangerousAction: "share_access",
     build: (context) => ({ method: "POST", path: vehiclePath(context, "/invitations"), body: {} }),
+  },
+  share_invite_redeem: {
+    target: "account",
+    scopes: ["vehicle_cmds"],
+    mutates: true,
+    dangerousAction: "share_access",
+    build: ({ params }) => ({
+      method: "POST",
+      path: "/api/1/invitations/redeem",
+      body: { code: requiredString(params, "code", INVITATION_CODE) },
+    }),
   },
   share_invite_revoke: {
     target: "vehicle",
@@ -372,6 +458,17 @@ export const FLEET_ENDPOINTS = {
   remote_boombox: vehicleCommand("remote_boombox", (params) => ({
     sound: BOOMBOX_SOUNDS[oneOf(params, "sound", Object.keys(BOOMBOX_SOUNDS) as (keyof typeof BOOMBOX_SOUNDS)[])],
   })),
+  remote_auto_steering_wheel_heat_climate_request: vehicleCommand(
+    "remote_auto_steering_wheel_heat_climate_request",
+    (params) => ({
+      on: bool(params, "on"),
+    }),
+  ),
+  remote_steering_wheel_heat_level_request: vehicleCommand("remote_steering_wheel_heat_level_request", (params) => ({
+    level:
+      WHEEL_HEAT_LEVELS[oneOf(params, "level", Object.keys(WHEEL_HEAT_LEVELS) as (keyof typeof WHEEL_HEAT_LEVELS)[])],
+  })),
+  sunroof_stop: vehicleCommand("sun_roof_control", () => ({ state: "stop" })),
 
   // Energy products (Powerwall, solar, Wall Connector).
   energy_live_status: get("energy_site", ENERGY_READ, (context) => sitePath(context, "/live_status")),
@@ -395,9 +492,7 @@ export const FLEET_ENDPOINTS = {
       method: "GET",
       path: query(sitePath(context, "/telemetry_history"), {
         kind: "charge",
-        start_date: optionalString(context.params, "start_date", RFC3339),
-        end_date: optionalString(context.params, "end_date", RFC3339),
-        time_zone: optionalString(context.params, "time_zone", TIME_ZONE),
+        ...historyWindow(context.params),
       }),
     }),
   },
@@ -439,8 +534,20 @@ export const FLEET_ENDPOINTS = {
   // Account.
   products: get("account", ["vehicle_device_data", "energy_device_data"], () => "/api/1/products"),
   user_me: get("account", USER_READ, () => "/api/1/users/me"),
-  user_region: get("account", USER_READ, () => "/api/1/users/region"),
-  user_orders: get("account", USER_READ, () => "/api/1/users/orders"),
+  user_region: get(
+    "account",
+    [
+      "vehicle_device_data",
+      "vehicle_location",
+      "vehicle_charging_cmds",
+      "vehicle_cmds",
+      "energy_cmds",
+      "energy_device_data",
+      "user_data",
+    ],
+    () => "/api/1/users/region",
+  ),
+  user_orders: get("account", VEHICLE_READ, () => "/api/1/users/orders"),
   user_feature_config: get("account", USER_READ, () => "/api/1/users/feature_config"),
 } satisfies Record<string, FleetEndpoint>;
 
@@ -483,6 +590,9 @@ const CHARGING_COMMANDS = new Set([
   "add_charge_schedule",
   "remove_charge_schedule",
   "batch_remove_charge_schedules",
+  "add_precondition_schedule",
+  "remove_precondition_schedule",
+  "batch_remove_precondition_schedules",
 ]);
 
 export function signedCommandScopes(command: string): ScopeRequirement {
