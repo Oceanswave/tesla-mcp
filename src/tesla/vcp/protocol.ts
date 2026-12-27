@@ -36,6 +36,9 @@ export type VcpDomain = typeof DOMAIN_VEHICLE_SECURITY | typeof DOMAIN_INFOTAINM
 // `Flags` values are bit positions, not masks. Tesla's official client uses
 // `1 << FLAG_ENCRYPT_RESPONSE`, where FLAG_ENCRYPT_RESPONSE is enum value 1.
 export const FLAG_ENCRYPT_RESPONSE = 1 << 1;
+const SESSION_SUPPORTS_DETACHED = 1 << 0;
+const HMAC_PERSONALIZED = 8;
+const AES_GCM_DETACHED = 10;
 
 export const MESSAGE_FAULT = {
   NONE: 0,
@@ -142,6 +145,7 @@ export function parseRoutableResponse(data: Uint8Array): RoutableResponse {
 }
 
 export type ParsedSessionInfo = {
+  supportsDetached: boolean;
   counter: number;
   publicKey: Uint8Array;
   epoch: Uint8Array;
@@ -156,7 +160,11 @@ export function parseSessionInfo(data: Uint8Array): ParsedSessionInfo {
   const epoch = bytesField(fields, 3);
   const clockTime = numberField(fields, 4) ?? 0;
   const status = numberField(fields, 5) ?? 0;
+  const flags = numberField(fields, 7) ?? 0;
   if (
+    !Number.isSafeInteger(flags) ||
+    flags < 0 ||
+    flags > 0xffff_ffff ||
     !Number.isSafeInteger(counter) ||
     counter < 0 ||
     counter > 0xffff_ffff ||
@@ -171,7 +179,7 @@ export function parseSessionInfo(data: Uint8Array): ParsedSessionInfo {
   ) {
     throw new Error("invalid session info");
   }
-  return { counter, publicKey, epoch, clockTime, status };
+  return { counter, publicKey, epoch, clockTime, status, supportsDetached: (flags & SESSION_SUPPORTS_DETACHED) !== 0 };
 }
 
 function destinationDomain(domain: number): Uint8Array {
@@ -216,8 +224,27 @@ function uint32BigEndian(value: number): Uint8Array {
   return bytes;
 }
 
-/** Command authentication metadata, byte-for-byte compatible with tescmd and
- * Tesla's metadata hash. TAG_END (0xff) is added by the HMAC caller. */
+/** CarServer Action -> service -> command. The prefix carries the same two
+ * field numbers with an empty command body, as in Signer.EncryptDetach. */
+export function splitCommandParameters(payload: Uint8Array): { prefix: Uint8Array; parameters: Uint8Array } {
+  const oneField = (message: Uint8Array) => {
+    const fields = parseFields(message);
+    const field = fields[0];
+    if (fields.length !== 1 || field?.wireType !== 2 || !(field.value instanceof Uint8Array)) {
+      throw new Error("invalid detached command envelope");
+    }
+    return { number: field.number, value: field.value };
+  };
+  const service = oneField(payload);
+  const command = oneField(service.value);
+  return {
+    prefix: encodeLengthDelimited(service.number, encodeLengthDelimited(command.number, EMPTY)),
+    parameters: command.value,
+  };
+}
+
+/** Command authentication metadata. Both callers append TAG_END (0xff)
+ * before computing the HMAC or the SHA-256 additional data digest. */
 export function encodeCommandMetadata(input: {
   vin: string;
   epoch: Uint8Array;
@@ -225,9 +252,10 @@ export function encodeCommandMetadata(input: {
   counter: number;
   domain: VcpDomain;
   flags: number;
+  prefix?: Uint8Array;
 }): Uint8Array {
   const parts = [
-    encodeTlv(0, new Uint8Array([8])), // SIGNATURE_TYPE_HMAC_PERSONALIZED
+    encodeTlv(0, new Uint8Array([input.prefix ? AES_GCM_DETACHED : HMAC_PERSONALIZED])),
     encodeTlv(1, new Uint8Array([input.domain])),
     encodeTlv(2, encoder.encode(input.vin)),
     encodeTlv(3, input.epoch),
@@ -236,6 +264,7 @@ export function encodeCommandMetadata(input: {
   ];
   // Tesla omits the flags TLV when no flags are set.
   if (input.flags) parts.push(encodeTlv(7, uint32BigEndian(input.flags)));
+  if (input.prefix) parts.push(encodeTlv(10, input.prefix));
   return concatBytes(...parts);
 }
 
@@ -250,13 +279,16 @@ export function encodeSessionInfoMetadata(vin: string, challenge: Uint8Array): U
   );
 }
 
-/** The request hash a response is bound to, per Tesla's RequestID
- * (internal/authentication/peer.go): SIGNATURE_TYPE_HMAC_PERSONALIZED followed
- * by the command's HMAC tag, which VCSEC truncates to 16 bytes. */
-export function responseRequestHash(requestDomain: VcpDomain, requestTag: Uint8Array): Uint8Array {
+/** Tesla RequestID binds the response to the request's authentication
+ * method and tag. Only VCSEC HMAC truncates its tag. */
+export function responseRequestHash(requestDomain: VcpDomain, requestTag: Uint8Array, detached = false): Uint8Array {
+  if (detached) {
+    if (requestDomain !== DOMAIN_INFOTAINMENT || requestTag.byteLength !== 16) throw new Error("invalid detached tag");
+    return concatBytes(new Uint8Array([AES_GCM_DETACHED]), requestTag);
+  }
   if (requestTag.byteLength !== 32) throw new Error("invalid request tag");
   const tag = requestDomain === DOMAIN_VEHICLE_SECURITY ? requestTag.subarray(0, 16) : requestTag;
-  return concatBytes(new Uint8Array([8]), tag);
+  return concatBytes(new Uint8Array([HMAC_PERSONALIZED]), tag);
 }
 
 /** AES-GCM response metadata from Tesla's vehicle-command protocol. The
@@ -275,8 +307,13 @@ export function encodeResponseMetadata(input: {
     !Number.isInteger(input.domain) ||
     input.domain < 0 ||
     input.domain > 255 ||
-    (input.requestHash.byteLength !== 17 && input.requestHash.byteLength !== 33) ||
-    input.requestHash[0] !== 8
+    !(
+      (input.requestHash[0] === HMAC_PERSONALIZED &&
+        (input.requestHash.byteLength === 17 || input.requestHash.byteLength === 33)) ||
+      (input.requestHash[0] === AES_GCM_DETACHED &&
+        input.requestHash.byteLength === 17 &&
+        input.domain === DOMAIN_INFOTAINMENT)
+    )
   ) {
     throw new Error("invalid response metadata");
   }
@@ -301,6 +338,7 @@ export function buildSignedCommand(input: {
   counter: number;
   expiresAt: number;
   tag: Uint8Array;
+  detached?: { nonce: Uint8Array; prefix: Uint8Array };
   domain: VcpDomain;
   flags: number;
 }): Uint8Array {
@@ -310,18 +348,26 @@ export function buildSignedCommand(input: {
     input.routingAddress.byteLength !== 16 ||
     input.uuid.byteLength !== 16 ||
     input.epoch.byteLength !== 16 ||
-    input.tag.byteLength !== 32
+    input.tag.byteLength !== (input.detached ? 16 : 32) ||
+    (input.detached &&
+      (input.domain !== DOMAIN_INFOTAINMENT ||
+        input.detached.nonce.byteLength !== 12 ||
+        !input.detached.prefix.byteLength))
   ) {
     throw new Error("invalid signed command input");
   }
   const keyIdentity = encodeLengthDelimited(1, input.publicKey);
-  const hmacData = concatBytes(
-    encodeLengthDelimited(1, input.epoch),
+  const authData = concatBytes(
+    encodeLengthDelimited(1, input.detached?.nonce ?? input.epoch),
     encodeVarintField(2, input.counter),
     encodeFixed32Field(3, input.expiresAt),
     encodeLengthDelimited(4, input.tag),
+    input.detached ? encodeLengthDelimited(5, input.detached.prefix) : EMPTY,
   );
-  const signatureData = concatBytes(encodeLengthDelimited(1, keyIdentity), encodeLengthDelimited(8, hmacData));
+  const signatureData = concatBytes(
+    encodeLengthDelimited(1, keyIdentity),
+    encodeLengthDelimited(input.detached ? 10 : 8, authData),
+  );
   return concatBytes(
     encodeLengthDelimited(6, destinationDomain(input.domain)),
     encodeLengthDelimited(7, destinationRoutingAddress(input.routingAddress)),

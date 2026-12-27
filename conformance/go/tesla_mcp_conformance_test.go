@@ -89,7 +89,20 @@ type conformanceVectors struct {
 	LockPayload hexBytes             `json:"lock_payload"`
 	HonkPayload hexBytes             `json:"honk_payload"`
 	Commands    []conformanceCommand `json:"commands"`
-	Response    struct {
+	Detached    struct {
+		SessionInfo    hexBytes `json:"session_info"`
+		SessionInfoTag hexBytes `json:"session_info_tag"`
+		Commands       []struct {
+			Name          string   `json:"name"`
+			Nonce         hexBytes `json:"nonce"`
+			UUID          hexBytes `json:"uuid"`
+			Payload       hexBytes `json:"payload"`
+			Request       hexBytes `json:"request"`
+			ResponseNonce hexBytes `json:"response_nonce"`
+			Response      hexBytes `json:"response"`
+		} `json:"commands"`
+	} `json:"detached"`
+	Response struct {
 		Counter         uint32   `json:"counter"`
 		Flags           uint32   `json:"flags"`
 		Fault           uint32   `json:"fault"`
@@ -282,6 +295,9 @@ func TestTeslaMCPConformance(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// These HMAC fixtures model a domain without the optional detached
+		// capability. Test the advertised capability with Tesla's default below.
+		verifier.Flags = 0
 		copy(verifier.epoch[:], v.Inputs.Epoch)
 		verifier.counter = v.Inputs.SessionCounter
 		verifier.timeZero = time.Now().Add(-time.Duration(v.Inputs.ClockTime)*time.Second - halfSecond)
@@ -307,6 +323,10 @@ func TestTeslaMCPConformance(t *testing.T) {
 		t.Fatal("handshake failed; cannot sign commands")
 	}
 
+	if domain == universal.Domain_DOMAIN_INFOTAINMENT {
+		t.Run("Detached", func(t *testing.T) { checkDetached(t, v, client, vehicle) })
+	}
+
 	t.Run("Payload", func(t *testing.T) {
 		if domain == universal.Domain_DOMAIN_INFOTAINMENT {
 			// pkg/vehicle HonkHorn
@@ -328,6 +348,7 @@ func TestTeslaMCPConformance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	verifier.Flags = 0
 	copy(verifier.epoch[:], v.Inputs.Epoch)
 	verifier.counter = v.Inputs.SessionCounter
 	verifier.timeZero = time.Now().Add(-time.Duration(v.Inputs.ClockTime) * time.Second)
@@ -455,4 +476,75 @@ func TestTeslaMCPConformance(t *testing.T) {
 		}
 		expectBytes(t, "decrypted response", received.GetProtobufMessageAsBytes(), r.Plaintext)
 	})
+}
+
+// Supply the fixture nonce in place of NativeSession's random one. Tesla's
+// AuthorizeHMAC and Verifier.Encrypt still construct the complete messages.
+type fixedNonceSession struct {
+	*NativeSession
+	nonce []byte
+}
+
+func (s fixedNonceSession) Encrypt(plaintext, aad []byte) ([]byte, []byte, []byte, error) {
+	sealed := s.gcm.Seal(nil, s.nonce, plaintext, aad)
+	return s.nonce, sealed[:len(plaintext)], sealed[len(plaintext):], nil
+}
+
+func checkDetached(t *testing.T, v *conformanceVectors, client, vehicle ECDHPrivateKey) {
+	vin := []byte(v.Inputs.VIN)
+	verifier, err := NewVerifier(vehicle, vin, universal.Domain_DOMAIN_INFOTAINMENT, client.PublicBytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(verifier.epoch[:], v.Inputs.Epoch)
+	verifier.counter = v.Inputs.SessionCounter
+	verifier.timeZero = time.Now().Add(-time.Duration(v.Inputs.ClockTime)*time.Second - halfSecond)
+	info, tag, err := verifier.SignedSessionInfo(v.Inputs.HandshakeUUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectBytes(t, "advertised session", info, v.Detached.SessionInfo)
+	expectBytes(t, "advertised session tag", tag, v.Detached.SessionInfoTag)
+	signer, err := NewAuthenticatedSigner(client, vin, v.Inputs.HandshakeUUID, info, tag)
+	if err != nil || !signer.SupportsDetached {
+		t.Fatalf("expected authenticated detached support, got %v", err)
+	}
+	if len(v.Detached.Commands) < 2 {
+		t.Fatal("expected both empty and non-empty parameter fixtures")
+	}
+	clientSession := signer.session.(*NativeSession)
+	vehicleSession := verifier.session.(*NativeSession)
+	for _, c := range v.Detached.Commands {
+		t.Run(c.Name, func(t *testing.T) {
+			signer.session = fixedNonceSession{clientSession, c.Nonce}
+			verifier.session = fixedNonceSession{vehicleSession, c.ResponseNonce}
+			msg := commandMessage(v, v.Commands[0])
+			msg.Uuid = c.UUID
+			msg.Payload = &universal.RoutableMessage_ProtobufMessageAsBytes{ProtobufMessageAsBytes: c.Payload}
+			signer.timeZero = time.Now().Add(-time.Duration(v.Inputs.ClockTime) * time.Second)
+			if err := signer.AuthorizeHMAC(msg, time.Duration(v.Inputs.TTLSeconds)*time.Second+halfSecond); err != nil {
+				t.Fatal(err)
+			}
+			expectMessage(t, "detached request", msg, c.Request)
+			id := RequestID(msg)
+			plain, err := verifier.Verify(msg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			expectBytes(t, "detached plaintext", plain, c.Payload)
+			reply := &universal.RoutableMessage{
+				ToDestination: msg.FromDestination, FromDestination: msg.ToDestination,
+				Payload:     &universal.RoutableMessage_ProtobufMessageAsBytes{ProtobufMessageAsBytes: v.Response.Plaintext},
+				RequestUuid: c.UUID, Flags: v.Response.Flags,
+			}
+			if err := verifier.Encrypt(reply, id, v.Response.Counter); err != nil {
+				t.Fatal(err)
+			}
+			expectMessage(t, "detached response", reply, c.Response)
+			if _, err := signer.Decrypt(reply, id); err != nil {
+				t.Fatal(err)
+			}
+			expectBytes(t, "detached response plaintext", reply.GetProtobufMessageAsBytes(), v.Response.Plaintext)
+		})
+	}
 }

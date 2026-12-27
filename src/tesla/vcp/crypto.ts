@@ -139,6 +139,28 @@ export async function sha256Digest(...data: Uint8Array[]): Promise<Uint8Array> {
   return new Uint8Array(await crypto.subtle.digest("SHA-256", asArrayBuffer(concatBytes(...data))));
 }
 
+/** Protect the innermost command parameters for a negotiated detached
+ * session. The prefix and session metadata are authenticated as AAD. */
+export async function encryptCommandParameters(
+  sessionKey: Uint8Array,
+  nonce: Uint8Array,
+  parameters: Uint8Array,
+  additionalData: Uint8Array,
+): Promise<{ ciphertext: Uint8Array; tag: Uint8Array }> {
+  if (sessionKey.byteLength !== 16 || nonce.byteLength !== 12 || additionalData.byteLength !== 32) {
+    throw new Error("invalid AES-GCM command parameters");
+  }
+  const key = await crypto.subtle.importKey("raw", asArrayBuffer(sessionKey), { name: "AES-GCM" }, false, ["encrypt"]);
+  const sealed = new Uint8Array(
+    await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv: asArrayBuffer(nonce), additionalData: asArrayBuffer(additionalData), tagLength: 128 },
+      key,
+      asArrayBuffer(parameters),
+    ),
+  );
+  return { ciphertext: sealed.slice(0, -16), tag: sealed.slice(-16) };
+}
+
 /** Decrypt and authenticate a Tesla AES-GCM response. Response encryption
  * uses the 128-bit ECDH-derived session key directly. */
 export async function decryptAesGcmResponse(

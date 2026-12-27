@@ -196,10 +196,37 @@ var teslaCalls = map[string]func(context.Context, *Vehicle) error{
 	"speed_limit_set_limit_65":    func(c context.Context, v *Vehicle) error { return v.SpeedLimitSetLimitMPH(c, 65) },
 	"speed_limit_clear_pin":       func(c context.Context, v *Vehicle) error { return v.ClearSpeedLimitPIN(c, "1111") },
 	"speed_limit_clear_pin_admin": func(c context.Context, v *Vehicle) error { return v.ClearSpeedLimitPINAdminAction(c) },
-	"guest_mode_on":               func(c context.Context, v *Vehicle) error { return v.SetGuestMode(c, true) },
-	"guest_mode_off":              func(c context.Context, v *Vehicle) error { return v.SetGuestMode(c, false) },
-	"erase_user_data":             func(c context.Context, v *Vehicle) error { return v.EraseGuestData(c) },
-	"trigger_homelink":            func(c context.Context, v *Vehicle) error { return v.TriggerHomelink(c, 37.5, -122.25) },
+
+	"parental_controls_activate":        func(c context.Context, v *Vehicle) error { return v.ParentalControlsActivate(c, "0123") },
+	"parental_controls_deactivate":      func(c context.Context, v *Vehicle) error { return v.ParentalControlsDeactivate(c, "0123") },
+	"parental_controls_clear_pin_admin": func(c context.Context, v *Vehicle) error { return v.ParentalControlsClearPIN(c) },
+	"parental_controls_set_speed_limit": func(c context.Context, v *Vehicle) error { return v.ParentalControlsSetSpeedLimit(c, 65.5) },
+	"parental_controls_enable_setting_speed_limit": func(c context.Context, v *Vehicle) error {
+		return v.ParentalControlsEnableSetting(c, ParentalControlsSettingSpeedLimit, false)
+	},
+	"parental_controls_enable_setting_acceleration": func(c context.Context, v *Vehicle) error {
+		return v.ParentalControlsEnableSetting(c, ParentalControlsSettingAcceleration, true)
+	},
+	"parental_controls_enable_setting_safety_features": func(c context.Context, v *Vehicle) error {
+		return v.ParentalControlsEnableSetting(c, ParentalControlsSettingSafetyFeatures, false)
+	},
+	"parental_controls_enable_setting_curfew": func(c context.Context, v *Vehicle) error {
+		return v.ParentalControlsEnableSetting(c, ParentalControlsSettingCurfew, true)
+	},
+	"parental_controls_enable_setting_browser_blocked": func(c context.Context, v *Vehicle) error {
+		return v.ParentalControlsEnableSetting(c, ParentalControlsSettingBrowserBlocked, false)
+	},
+	"parental_controls_enable_setting_theater_blocked": func(c context.Context, v *Vehicle) error {
+		return v.ParentalControlsEnableSetting(c, ParentalControlsSettingTheaterBlocked, true)
+	},
+	"parental_controls_enable_setting_arcade_blocked": func(c context.Context, v *Vehicle) error {
+		return v.ParentalControlsEnableSetting(c, ParentalControlsSettingArcadeBlocked, true)
+	},
+
+	"guest_mode_on":    func(c context.Context, v *Vehicle) error { return v.SetGuestMode(c, true) },
+	"guest_mode_off":   func(c context.Context, v *Vehicle) error { return v.SetGuestMode(c, false) },
+	"erase_user_data":  func(c context.Context, v *Vehicle) error { return v.EraseGuestData(c) },
+	"trigger_homelink": func(c context.Context, v *Vehicle) error { return v.TriggerHomelink(c, 37.5, -122.25) },
 
 	"schedule_software_update_2h": func(c context.Context, v *Vehicle) error {
 		return v.ScheduleSoftwareUpdate(c, 2*time.Hour)

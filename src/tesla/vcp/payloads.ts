@@ -159,6 +159,16 @@ export const COP_TEMPERATURES = ["low", "medium", "high"] as const;
 export const CLIMATE_KEEPER_MODES = ["off", "on", "dog", "camp"] as const;
 export const SCHEDULE_DAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"] as const;
 export const DEPARTURE_POLICIES = ["off", "all_week", "weekdays"] as const;
+// Values in Tesla's ParentalControlsEnableSettingsAction enum, in wire order.
+export const PARENTAL_SETTINGS = [
+  "speed_limit",
+  "acceleration",
+  "safety_features",
+  "curfew",
+  "browser_blocked",
+  "theater_blocked",
+  "arcade_blocked",
+] as const;
 
 // HvacSeatHeaterAction oneofs: levels are Void fields 2-5 (OFF..HIGH), seats
 // Void fields 7-15 (FRONT_LEFT..THIRD_ROW_RIGHT), in SeatPosition order.
@@ -406,6 +416,16 @@ export const carServerPayloads = {
     vehicleAction(8, encodeDoubleField(1, decimal(params, "limit_mph", 50, 120))),
   speed_limit_clear_pin: (params: CommandParams) => vehicleAction(7, encodeStringField(1, pin(params, "pin"))),
   speed_limit_clear_pin_admin: () => vehicleAction(79),
+  parental_controls_activate: (params: CommandParams) =>
+    vehicleAction(111, concatBytes(encodeBoolField(1, true), encodeStringField(2, pin(params, "pin")))),
+  parental_controls_deactivate: (params: CommandParams) => vehicleAction(111, encodeStringField(2, pin(params, "pin"))),
+  parental_controls_clear_pin_admin: () => vehicleAction(110),
+  parental_controls_enable_setting: (params: CommandParams) => {
+    const setting = PARENTAL_SETTINGS.indexOf(choice(params, "setting", PARENTAL_SETTINGS));
+    return vehicleAction(112, concatBytes(optEnum(1, setting), optBool(2, flag(params, "enable"))));
+  },
+  parental_controls_set_speed_limit: (params: CommandParams) =>
+    vehicleAction(113, encodeDoubleField(1, decimal(params, "limit_mph", 50, 120))),
   // VehicleState.GuestMode { bool GuestModeActive = 1 }
   guest_mode: (params: CommandParams) => vehicleAction(65, optBool(1, flag(params, "enabled"))),
   erase_user_data: () => vehicleAction(72),

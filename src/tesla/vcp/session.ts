@@ -13,6 +13,7 @@ import {
   deriveSessionInfoKey,
   deriveSessionKey,
   deriveSigningKey,
+  encryptCommandParameters,
   hmacSha256,
   importVcpPrivateKey,
   sha256Digest,
@@ -39,6 +40,7 @@ import {
   responseRequestHash,
   SIGNED_COMMANDS,
   type SignedCommandName,
+  splitCommandParameters,
   VCSEC_INFORMATION,
   type VcpDomain,
   validVIN,
@@ -125,7 +127,8 @@ export type SignedCommandResult =
   { ok: true } | { ok: false; error: { code: VcpErrorCode; retryable: boolean; stage: string; reason?: string } };
 
 type Session = {
-  responseEncryptionKey: Uint8Array;
+  encryptionKey: Uint8Array;
+  detached: boolean;
   signingKey: Uint8Array;
   epoch: Uint8Array;
   counter: number;
@@ -268,6 +271,7 @@ export class TeslaVcpCore {
       this.sessions.delete(domain);
       throw new VcpError("session_unavailable", false, "expiry_range");
     }
+    const detached = session.detached ? splitCommandParameters(payload) : undefined;
     const metadata = encodeCommandMetadata({
       vin,
       epoch: session.epoch,
@@ -275,15 +279,29 @@ export class TeslaVcpCore {
       counter: session.counter,
       domain,
       flags: spec.flags,
+      prefix: detached?.prefix,
     });
-    const tag = await hmacSha256(session.signingKey, metadata, new Uint8Array([0xff]), payload);
+    const end = new Uint8Array([0xff]);
+    // A fresh independent 96-bit nonce for every send, including explicit
+    // retries. Never resend in the clear after a detached encryption failure.
+    const protection = detached ? { prefix: detached.prefix, nonce: this.checkedRandom16().slice(0, 12) } : undefined;
+    const { ciphertext, tag } =
+      detached && protection
+        ? await encryptCommandParameters(
+            session.encryptionKey,
+            protection.nonce,
+            detached.parameters,
+            await sha256Digest(metadata, end),
+          )
+        : { ciphertext: payload, tag: await hmacSha256(session.signingKey, metadata, end, payload) };
     const uuid = this.checkedRandom16();
     const key = await this.keyMaterial();
     const envelope = buildSignedCommand({
       publicKey: key.publicKey,
       routingAddress: this.routingAddress,
       uuid,
-      payload,
+      payload: ciphertext,
+      detached: protection,
       epoch: session.epoch,
       counter: session.counter,
       expiresAt,
@@ -345,13 +363,13 @@ export class TeslaVcpCore {
             domain: response.fromDomain,
             counter: response.responseCounter,
             flags: response.flags,
-            requestHash: responseRequestHash(domain, tag),
+            requestHash: responseRequestHash(domain, tag, session.detached),
             fault: response.fault,
           }),
           new Uint8Array([0xff]),
         );
         responsePayload = await decryptAesGcmResponse(
-          session.responseEncryptionKey,
+          session.encryptionKey,
           response.responseNonce,
           responsePayload,
           response.responseTag,
@@ -537,7 +555,10 @@ export class TeslaVcpCore {
         }
         const now = this.now();
         const session: Session = {
-          responseEncryptionKey: sessionKey.slice(),
+          encryptionKey: sessionKey.slice(),
+          // Only infotainment advertises detached encryption in Tesla's
+          // protocol. The authenticated SessionInfo is authoritative.
+          detached: domain === DOMAIN_INFOTAINMENT && info.supportsDetached,
           signingKey: await deriveSigningKey(sessionKey),
           epoch: info.epoch.slice(),
           counter: info.counter,

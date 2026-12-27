@@ -22,6 +22,7 @@ import {
   DEPARTURE_POLICIES,
   FRONT_SEATS,
   HEAT_LEVELS,
+  PARENTAL_SETTINGS,
   SCHEDULE_DAYS,
   SEAT_HEATER_POSITIONS,
 } from "../tesla/vcp/payloads";
@@ -783,6 +784,54 @@ const SIGNED_TOOLS: SignedToolSpec[] = [
     "The Speed Limit Mode PIN is cleared.",
     "Clear the Speed Limit Mode PIN without the PIN (owner and fleet manager only; firmware 2023.38+).",
     { dangerousAction: "speed_limit" },
+  ),
+  signed(
+    "tesla_parental_controls_activate",
+    "parental_controls_activate",
+    "activate Parental Controls",
+    "Parental Controls are active.",
+    "Activate Parental Controls with a four-digit PIN. Configure restrictions first. Reuse the existing PIN if one was set.",
+    { input: { pin }, dangerousAction: "parental_controls" },
+  ),
+  signed(
+    "tesla_parental_controls_deactivate",
+    "parental_controls_deactivate",
+    "deactivate Parental Controls",
+    "Parental Controls are inactive. The PIN is still stored.",
+    "Deactivate Parental Controls using the current four-digit PIN. This leaves the PIN in place.",
+    { input: { pin }, dangerousAction: "parental_controls", destructive: true },
+  ),
+  signed(
+    "tesla_parental_controls_clear_pin_admin",
+    "parental_controls_clear_pin_admin",
+    "clear the stored Parental Controls PIN",
+    "The stored Parental Controls PIN has been cleared.",
+    "Clear the stored Parental Controls PIN without providing it. Only owners and fleet managers can do this.",
+    { dangerousAction: "parental_controls", destructive: true },
+  ),
+  signed(
+    "tesla_parental_controls_enable_setting",
+    "parental_controls_enable_setting",
+    (input) => `${input.enable ? "enable" : "disable"} the Parental Controls setting ${input.setting}`,
+    (input) => `Parental Controls setting ${input.setting} is ${input.enable ? "enabled" : "disabled"}.`,
+    "Enable or disable one restriction while Parental Controls are inactive. Activate separately when ready.",
+    {
+      input: { setting: z.enum(PARENTAL_SETTINGS), enable: enabled },
+      dangerousAction: "parental_controls",
+      destructive: true,
+    },
+  ),
+  signed(
+    "tesla_parental_controls_set_speed_limit",
+    "parental_controls_set_speed_limit",
+    (input) => `set the Parental Controls speed limit to ${input.limit_mph} mph`,
+    (input) =>
+      `Parental Controls speed limit set to ${input.limit_mph} mph. Enforcement requires the speed_limit setting and active Parental Controls.`,
+    "Set the speed cap while Parental Controls are inactive. Enable the speed_limit setting before activation. This does not toggle Speed Limit Mode.",
+    {
+      input: { limit_mph: z.number().min(50).max(120).describe("Maximum speed in mph (50 to 120).") },
+      dangerousAction: "parental_controls",
+    },
   ),
   signed(
     "tesla_guest_mode_set",

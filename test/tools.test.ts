@@ -277,6 +277,7 @@ describe("dangerous commands", () => {
       owner.signedVehicleCommand({ command: "door_unlock" }),
       owner.signedVehicleCommand({ command: "set_sentry_mode", params: { on: false } }),
       owner.signedVehicleCommand({ command: "set_valet_mode", params: { on: true, pin: "1234" } }),
+      owner.signedVehicleCommand({ command: "parental_controls_clear_pin_admin" }),
       owner.fleetEndpoint("share_invite_create"),
     ]) {
       expect(await call).toMatchObject({ ok: false, error: { code: "dangerous_disabled" } });
@@ -286,6 +287,40 @@ describe("dangerous commands", () => {
     expect(await owner.signedVehicleCommand({ command: "set_sentry_mode", params: { on: true } })).toMatchObject({
       ok: true,
     });
+  });
+
+  it("gates every parental command, omits PINs from summaries and audit, and sends Tesla's payloads", async () => {
+    const tesla = new FakeTesla();
+    const fetchSpy = tesla.install();
+    const { client, owner } = await connect({ DANGEROUS_COMMANDS_ENABLED: "true" });
+    const commands = COMMANDS.vectors.filter((v) => v.command.startsWith("parental_controls_"));
+    expect(new Set(commands.map((v) => v.command)).size).toBe(5);
+    for (const v of commands) {
+      const name = `tesla_${v.command}`;
+      const result = (await client.callTool({ name, arguments: v.params })) as ToolResult;
+      expect(result.structuredContent).toMatchObject({ error: "confirmation_required" });
+      const dry = (await client.callTool({
+        name,
+        arguments: { ...v.params, confirm: true, dryRun: true },
+      })) as ToolResult;
+      expect(dry.structuredContent).toMatchObject({ dryRun: true });
+      expect(JSON.stringify([result, dry])).not.toContain("0123");
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+    await runInDurableObject(owner, (instance: OwnerState) => {
+      Object.assign(instance, { env: { ...env, DANGEROUS_COMMANDS_ENABLED: "true" } });
+    });
+    for (const v of commands) {
+      const sent = (await client.callTool({
+        name: `tesla_${v.command}`,
+        arguments: { ...v.params, confirm: true },
+      })) as ToolResult;
+      expect(sent.isError).toBeFalsy();
+      expect(JSON.stringify(sent.structuredContent?.summary)).not.toContain("0123");
+    }
+    expect(tesla.car.received).toEqual(commands.map(({ domain, payload }) => ({ domain, payload })));
+    expect((await owner.auditRecent(100)).every((row) => !row.detail.includes("0123"))).toBe(true);
+    await client.close();
   });
 
   it('work once DANGEROUS_COMMANDS_ENABLED is "true"', async () => {
