@@ -72,7 +72,15 @@ export type FleetRequest = {
   method: "GET" | "POST" | "DELETE";
   path: string;
   body?: Record<string, unknown>;
-  format?: "pdf";
+  format?: "pdf" | ChargingPage;
+};
+
+export type ChargingPage = {
+  kind: "charging_history";
+  page: number;
+  size: number;
+  sortBy?: "chargeStartDateTime" | "totalEnergyDispensed";
+  direction: "ASC" | "DESC";
 };
 
 export type FleetEndpoint = {
@@ -208,6 +216,34 @@ function historyWindow(params: EndpointContext["params"]) {
   return { start_date, end_date, time_zone: requiredString(params, "time_zone", TIME_ZONE) };
 }
 
+/** Live Fleet requires both date bounds to honor either one. It can
+ * reject the documented sort parameters, so order the requested page
+ * locally and keep the upstream pagination intact. */
+function chargingHistory(context: EndpointContext): FleetRequest {
+  const { params } = context;
+  let startTime = optionalString(params, "start_time", RFC3339);
+  let endTime = optionalString(params, "end_time", RFC3339);
+  if (startTime || endTime) {
+    startTime ??= "1970-01-01T00:00:00Z";
+    endTime ??= new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+    if (!(Date.parse(startTime) < Date.parse(endTime))) throw new EndpointParamError("end_time");
+  }
+  const page = optionalInteger(params, "page", 1, 10_000) ?? 1;
+  const size = optionalInteger(params, "page_size", 1, 50) ?? 50;
+  const sortBy =
+    params.sort_by === undefined
+      ? params.sort_order === undefined
+        ? undefined
+        : "chargeStartDateTime"
+      : oneOf(params, "sort_by", ["chargeStartDateTime", "totalEnergyDispensed"] as const);
+  const direction = params.sort_order === undefined ? "DESC" : oneOf(params, "sort_order", ["ASC", "DESC"] as const);
+  return {
+    method: "GET",
+    path: query("/api/1/dx/charging/history", { vin: vin(context), startTime, endTime, pageNo: page, pageSize: size }),
+    format: { kind: "charging_history", page, size, sortBy, direction },
+  };
+}
+
 function vehicleData(context: EndpointContext): FleetRequest {
   const endpoints = context.params.endpoints;
   if (
@@ -329,18 +365,7 @@ export const FLEET_ENDPOINTS = {
     target: "vehicle",
     scopes: ["vehicle_charging_cmds"],
     mutates: false,
-    build: (context) => ({
-      method: "GET",
-      path: query("/api/1/dx/charging/history", {
-        vin: vin(context),
-        startTime: optionalString(context.params, "start_time", RFC3339),
-        endTime: optionalString(context.params, "end_time", RFC3339),
-        pageNo: optionalInteger(context.params, "page", 1, 10_000),
-        pageSize: optionalInteger(context.params, "page_size", 1, 50),
-        sortBy: optionalString(context.params, "sort_by", /^(chargeStartDateTime|totalEnergyDispensed)$/),
-        sortOrder: optionalString(context.params, "sort_order", /^(ASC|DESC)$/),
-      }),
-    }),
+    build: chargingHistory,
   },
 
   charging_invoice: {

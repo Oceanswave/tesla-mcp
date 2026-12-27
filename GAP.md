@@ -11,6 +11,14 @@ Reviewed on 2026-12-27 against Tesla's [Fleet API announcements](https://develop
 The comparison covers the published parameter schemas, the Go vehicle and proxy methods and the protocol messages.
 The Go pin in `conformance/run.sh` moved from v0.4.1 to `c5bdbc35`.
 
+## v0.2.1 charging compatibility
+
+The [charging history API](https://developer.tesla.com/docs/fleet-api/endpoints/charging-endpoints)
+can return a bare page or a page inside `response`. A null list with zero results means an empty
+window. The Worker normalizes both page shapes, completes one-sided date ranges and orders the
+requested page locally because Fleet can reject the documented sort fields. See also the
+[Python Fleet client's field notes](https://github.com/Teslemetry/python-tesla-fleet-api/blob/main/docs/teslemetry.md).
+
 ## v0.2.0 changes
 
 The [catalog](src/mcp/catalog.ts) and [core server](src/mcp/server.ts) expose **139 tools**, up from

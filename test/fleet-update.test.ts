@@ -131,6 +131,101 @@ describe("Fleet vehicle discovery and history", () => {
   });
 });
 
+describe("charging history", () => {
+  const path = "/api/1/dx/charging/history";
+  const tool = "tesla_vehicle_charging_history";
+  it.each(["bare", "wrapped"])(
+    "accepts a %s DX page, exposes totals and orders this page by actual instant",
+    async (shape) => {
+      const { tesla, client, call } = await fixture();
+      const body = {
+        data: [
+          { chargeStartDateTime: "2026-01-01T08:00:00+03:00", sessionId: 1 },
+          { chargeStartDateTime: "2026-01-01T07:00:00Z", sessionId: 2 },
+        ],
+        totalResults: 5,
+      };
+      tesla.respond("GET", path, JSON.stringify(shape === "bare" ? body : { response: body }));
+      const reply = await call(tool, {
+        page: 2,
+        page_size: 2,
+        end_time: "2026-02-01T00:00:00Z",
+        sort_by: "chargeStartDateTime",
+        sort_order: "DESC",
+      });
+      expect(reply.structuredContent).toMatchObject({
+        data: { data: [{ sessionId: 2 }, { sessionId: 1 }], totalResults: 5 },
+        pagination: { current: 2, previous: 1, next: 3, per_page: 2, count: 5, pages: 3 },
+      });
+      const filters = new URLSearchParams(tesla.fleetRequests.at(-1)?.search);
+      expect(Object.fromEntries(filters)).toEqual({
+        vin: tesla.vin,
+        startTime: "1970-01-01T00:00:00Z",
+        endTime: "2026-02-01T00:00:00Z",
+        pageNo: "2",
+        pageSize: "2",
+      });
+      await client.close();
+    },
+  );
+  it("sorts billed energy without counting tier usage twice or treating time as energy", async () => {
+    const { tesla, client, call } = await fixture();
+    tesla.respond("GET", path, {
+      data: [
+        {
+          sessionId: 1,
+          fees: [
+            { feeType: "CHARGING", uom: "kwh", usageBase: 12, usageTier2: 9 },
+            { feeType: "IDLE", uom: "minutes", usageBase: 40 },
+          ],
+        },
+        { sessionId: 2, fees: [{ feeType: "CHARGING", uom: "minutes", usageBase: 29 }] },
+        { sessionId: 3, fees: [{ feeType: "CHARGING", uom: "kWh", usageBase: 16 }] },
+      ],
+    });
+    const reply = await call(tool, { sort_by: "totalEnergyDispensed" });
+    expect(reply.structuredContent).toMatchObject({
+      data: { data: [{ sessionId: 3 }, { sessionId: 1 }, { sessionId: 2 }] },
+      pagination: { current: 1, next: null, count: null },
+    });
+    await client.close();
+  });
+  it("preserves large session identifiers, handles empty windows and rejects malformed pages", async () => {
+    const { tesla, client, call } = await fixture();
+    tesla.respond("GET", path, '{"data":[{"sessionId":9007199254740993}],"totalResults":1}');
+    expect((await call(tool)).structuredContent?.data).toMatchObject({ data: [{ sessionId: "9007199254740993" }] });
+    tesla.respond("GET", path, '{"data":null,"totalResults":0}');
+    expect((await call(tool)).structuredContent).toMatchObject({
+      data: { data: [], totalResults: 0 },
+      pagination: { next: null, count: 0 },
+    });
+    for (const malformed of [
+      { data: null },
+      { data: null, totalResults: 1 },
+      { data: [1] },
+      { data: [], totalResults: -1 },
+      { response: null, data: [] },
+      { error: "failed", data: [] },
+    ]) {
+      tesla.respond("GET", path, JSON.stringify(malformed));
+      expect((await call(tool)).structuredContent).toMatchObject({
+        error: "tesla_unavailable",
+        reason: "bad_response",
+      });
+    }
+    tesla.respond("GET", "/api/1/users/me", '{"data":[],"totalResults":0}');
+    expect((await call("tesla_account_me")).structuredContent?.error).toBe("tesla_unavailable");
+    await client.close();
+  });
+  it("rejects reversed windows before requesting any history", async () => {
+    const { tesla, client, call } = await fixture();
+    const reply = await call(tool, { start_time: "2026-01-01T00:00:00-08:00", end_time: "2026-01-01T07:30:00Z" });
+    expect(reply.structuredContent?.error).toBe("invalid_request");
+    expect(tesla.fleetRequests.some((request) => request.path === path)).toBe(false);
+    await client.close();
+  });
+});
+
 describe("charging invoices", () => {
   const path = "/api/1/dx/charging/invoice/abc-123";
   const invoice = new TextEncoder().encode(`%PDF-1.7\n${" ".repeat(9000)}\n%%EOF`);
@@ -155,6 +250,14 @@ describe("charging invoices", () => {
       await client.close();
     },
   );
+  it("verifies the PDF signature even under the schema's JSON content type", async () => {
+    const fleet = new FleetClient(
+      FLEET,
+      async () => new Response(invoice, { headers: { "Content-Type": "application/json" } }),
+    );
+    const response = await fleet.call(crypto.randomUUID(), { method: "GET", path, format: "pdf" });
+    expect(response.pdf).toEqual(invoice);
+  });
   it("rejects non-PDF responses and enforces the byte limit even without a length header", async () => {
     for (const create of [
       () => new Response("<html>not an invoice</html>"),

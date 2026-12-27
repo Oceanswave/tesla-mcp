@@ -3,7 +3,7 @@
 
 import { bytesFromBase64 } from "../bytes";
 import { USER_AGENT } from "../version";
-import type { FleetRequest } from "./endpoints";
+import type { ChargingPage, FleetRequest } from "./endpoints";
 import {
   defaultFetch,
   type FetchFn,
@@ -206,7 +206,9 @@ export class FleetClient {
       throw new FleetError("bad_response", null);
     }
     const envelope = record(parsed);
-    if (!envelope || !("response" in envelope) || envelope.error) throw new FleetError("bad_response", null);
+    if (!envelope || envelope.error) throw new FleetError("bad_response", null);
+    if (format?.kind === "charging_history") return parseChargingPage(envelope, format);
+    if (!("response" in envelope)) throw new FleetError("bad_response", null);
     const pagination = record(envelope.pagination);
     if (envelope.pagination != null && !pagination) throw new FleetError("bad_response", null);
     return { data: envelope.response, ...(pagination ? { pagination } : {}) };
@@ -217,25 +219,82 @@ export class FleetClient {
  * JSON.parse would silently round them. Never rewrite quoted string data. */
 function quoteFleetIds(text: string): string {
   return text.replace(
-    /("(?:energy_site_id|id|service_visit_id|share_user_id)"\s*:\s*)(\d+)(?=\s*[,}])/g,
+    /("(?:energy_site_id|id|service_visit_id|share_user_id|sessionId|sessionFeeId)"\s*:\s*)(\d+)(?=\s*[,}])/g,
     (whole, key: string, value: string) =>
       key.startsWith('"energy_site_id"') || value.length >= 16 ? `${key}"${value}"` : whole,
   );
 }
 
+/** Tesla's DX service can return the page itself, while its published
+ * example places the same page under response. Scope this normalization
+ * to charging history. No other endpoint accepts a bare object. */
+function parseChargingPage(envelope: Record<string, unknown>, options: ChargingPage): FleetReply {
+  const body = "response" in envelope ? record(envelope.response) : envelope;
+  if (!body || body.error) throw new FleetError("bad_response", null);
+  const total = body.totalResults ?? null;
+  if (total !== null && (typeof total !== "number" || !Number.isSafeInteger(total) || total < 0))
+    throw new FleetError("bad_response", null);
+  const data = body.data === null && total === 0 ? [] : body.data;
+  if (!Array.isArray(data) || data.length > 50 || data.some((item) => !record(item)))
+    throw new FleetError("bad_response", null);
+  const { page, size, sortBy, direction } = options;
+  if (sortBy) {
+    const key = (session: Record<string, unknown>) => {
+      if (sortBy === "totalEnergyDispensed") return chargingKwh(session);
+      const start = session.chargeStartDateTime;
+      return typeof start === "string" ? num(Date.parse(start)) : null;
+    };
+    data.sort((a, b) => {
+      const x = key(a);
+      const y = key(b);
+      if (x === null || y === null) return Number(x === null) - Number(y === null);
+      return direction === "ASC" ? x - y : y - x;
+    });
+  }
+  const pages = total === null ? null : Math.ceil(total / size);
+  const more = pages === null ? data.length === size : page < pages;
+  return {
+    data: { ...body, data },
+    pagination: {
+      previous: page > 1 ? page - 1 : null,
+      current: page,
+      next: more ? page + 1 : null,
+      per_page: size,
+      count: total,
+      pages,
+    },
+  };
+}
+
+function chargingKwh(session: Record<string, unknown>): number | null {
+  const direct = num(session.totalEnergyDispensed);
+  if (direct !== null || !Array.isArray(session.fees)) return direct;
+  // Tier fields can repeat a subset of base usage. Time and idle fees
+  // have no comparable kWh figure, so leave them out of the sort key.
+  let measured: number | null = null;
+  for (const item of session.fees) {
+    const fee = record(item);
+    if (str(fee?.feeType)?.toUpperCase() !== "CHARGING" || str(fee?.uom)?.toLowerCase() !== "kwh") continue;
+    const usage = num(fee?.usageBase);
+    if (usage !== null) measured = (measured ?? 0) + usage;
+  }
+  return measured;
+}
+
 /** Tesla documents raw PDF content. Some responses wrap it in the usual
  * JSON envelope. In either case cap bytes before building an MCP resource. */
 async function readInvoice(response: Response): Promise<FleetReply> {
-  let pdf: Uint8Array;
-  if (response.headers.get("Content-Type")?.toLowerCase().startsWith("application/json")) {
-    const limit = 4 * Math.ceil(MAX_INVOICE_BYTES / 3);
-    const body = JSON.parse(await readBoundedText(response, limit + 1024));
+  const json = response.headers.get("Content-Type")?.toLowerCase().startsWith("application/json");
+  const limit = 4 * Math.ceil(MAX_INVOICE_BYTES / 3);
+  // Tesla's example lists JSON but also describes the body as a raw PDF.
+  let pdf = await readBoundedBytes(response, json ? limit + 1024 : MAX_INVOICE_BYTES);
+  const isPdf = (data: Uint8Array) => new TextDecoder().decode(data.subarray(0, 5)) === "%PDF-";
+  if (json && !isPdf(pdf)) {
+    const body = JSON.parse(new TextDecoder().decode(pdf));
     if (typeof body?.response !== "string" || body.error) throw new FleetError("bad_response", null);
     pdf = bytesFromBase64(body.response, limit);
-  } else {
-    pdf = await readBoundedBytes(response, MAX_INVOICE_BYTES);
   }
-  if (pdf.byteLength > MAX_INVOICE_BYTES || new TextDecoder().decode(pdf.subarray(0, 5)) !== "%PDF-") {
+  if (pdf.byteLength > MAX_INVOICE_BYTES || !isPdf(pdf)) {
     throw new FleetError("bad_response", null);
   }
   return { data: { mimeType: "application/pdf", bytes: pdf.byteLength }, pdf };
