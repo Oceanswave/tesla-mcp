@@ -7,7 +7,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { bytesFromBase64, bytesToBase64, constantTimeEqual, random16 } from "../../bytes";
 import type { Env } from "../../env";
-import { defaultFetch, type FetchFn, fetchUpstream, readBoundedText } from "../http";
+import { defaultFetch, type FetchFn, fetchUpstream, mobileAccessDisabled, readBoundedText } from "../http";
 import {
   decryptAesGcmResponse,
   deriveSessionInfoKey,
@@ -93,6 +93,11 @@ export type VcpErrorCode =
   | "unauthorized"
   | "forbidden"
   | "remote_access_required"
+  | "payment_required"
+  | "incorrect_region"
+  | "account_locked"
+  | "precondition_failed"
+  | "not_supported"
   | "vehicle_unavailable"
   | "rate_limited"
   | "session_unavailable"
@@ -150,15 +155,29 @@ function delay(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
-function upstreamError(status: number): VcpError {
+async function upstreamError(response: Response): Promise<VcpError> {
+  const { status } = response;
   const stage = `upstream_http_${status}`;
-  if (status === 401) return new VcpError("unauthorized", false, stage);
+  if (status === 401)
+    return new VcpError(
+      (await mobileAccessDisabled(response)) ? "remote_access_required" : "unauthorized",
+      false,
+      stage,
+    );
+  await response.body?.cancel().catch(() => {});
+  if (status === 400) return new VcpError("invalid_request", false, stage);
+  if (status === 402) return new VcpError("payment_required", false, stage);
   if (status === 403) return new VcpError("forbidden", false, stage);
   // Fleet answers 408 when the vehicle (or the addressed subsystem) did not
   // respond: asleep, offline, or still booting after a wake.
   if (status === 408) return new VcpError("vehicle_unavailable", true, stage);
-  if (status === 422) return new VcpError("pairing_required", false, stage);
-  if (status === 429) return new VcpError("rate_limited", true, stage);
+  if (status === 412) return new VcpError("precondition_failed", false, stage);
+  if (status === 421) return new VcpError("incorrect_region", false, stage);
+  // vehicle-command's HTTP connector treats 422 as protocol unsupported.
+  // Never downgrade to an unsigned command.
+  if (status === 422) return new VcpError("not_supported", false, stage);
+  if (status === 423) return new VcpError("account_locked", false, stage);
+  if (status === 429) return new VcpError("rate_limited", false, stage);
   return new VcpError("service_unavailable", status >= 500, stage);
 }
 
@@ -315,14 +334,7 @@ export class TeslaVcpCore {
       encodedResponse = await this.postSignedCommand(vin, accessToken, envelope);
     } catch (error) {
       // These HTTP answers prove Fleet did not forward the command.
-      if (
-        error instanceof VcpError &&
-        (error.code === "unauthorized" ||
-          error.code === "forbidden" ||
-          error.code === "pairing_required" ||
-          error.code === "rate_limited" ||
-          error.code === "vehicle_unavailable")
-      ) {
+      if (error instanceof VcpError && error.code !== "service_unavailable") {
         throw error;
       }
       // Network failures, timeouts, 5xx, and malformed bodies can occur after
@@ -600,8 +612,7 @@ export class TeslaVcpCore {
       throw new VcpError("service_unavailable", true, "upstream_transport");
     }
     if (response.status !== 200) {
-      await response.body?.cancel().catch(() => {});
-      throw upstreamError(response.status);
+      throw await upstreamError(response);
     }
     let text: string;
     try {

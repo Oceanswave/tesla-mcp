@@ -670,14 +670,7 @@ export class OwnerState extends DurableObject<Env> {
             try {
               return (await this.withToken((token) => fleet.getVehicle(token, vehicle.vin))).state;
             } catch (error) {
-              if (
-                error instanceof FleetError &&
-                (error.code === "upstream_error" ||
-                  error.code === "vehicle_unavailable" ||
-                  error.code === "bad_response")
-              ) {
-                return null;
-              }
+              if (transientFleetError(error)) return null;
               throw error;
             }
           },
@@ -685,14 +678,8 @@ export class OwnerState extends DurableObject<Env> {
             try {
               await this.withToken((token) => fleet.wakeUp(token, vehicle.vin));
             } catch (error) {
-              // A failed wake_up just means "not online yet"; polling decides.
-              if (
-                !(error instanceof FleetError) ||
-                error.code === "unauthorized" ||
-                error.code === "forbidden" ||
-                error.code === "rate_limited"
-              )
-                throw error;
+              // Only a transient failure may mean the wake is still in progress.
+              if (!transientFleetError(error)) throw error;
             }
           },
           sendLock: () => this.signed(vehicle.vin, "door_lock"),
@@ -701,7 +688,7 @@ export class OwnerState extends DurableObject<Env> {
               return summarizeVehicleData(await this.withToken((token) => fleet.vehicleData(token, vehicle.vin)))
                 .locked;
             } catch (error) {
-              if (error instanceof FleetError && error.code !== "unauthorized") return null;
+              if (transientFleetError(error)) return null;
               throw error;
             }
           },
@@ -711,7 +698,12 @@ export class OwnerState extends DurableObject<Env> {
         LOCK_POLICY,
         { confirmLocked: true },
       );
-      const detail = `${outcome.ok ? outcome.detail : `${outcome.code} ${outcome.detail}`} attempts=${outcome.attempts}${outcome.woke ? " woke" : ""}${outcome.ok && outcome.confirmed ? " confirmed" : ""}`;
+      const status = outcome.ok
+        ? outcome.confirmed
+          ? outcome.detail
+          : "accepted_unconfirmed"
+        : `${outcome.code} ${outcome.detail}`;
+      const detail = `${status} attempts=${outcome.attempts}${outcome.woke ? " woke" : ""}${outcome.ok && outcome.confirmed ? " confirmed" : ""}`;
       this.audit({
         source: "tool",
         action: "lock",
@@ -1148,7 +1140,16 @@ function forbidden(scopes: ScopeRequirement | undefined): OwnerFailure {
   };
 }
 
+function transientFleetError(error: unknown): boolean {
+  return (
+    error instanceof FleetError &&
+    (error.code === "upstream_error" || error.code === "vehicle_unavailable" || error.code === "bad_response")
+  );
+}
+
 const FLEET_ERROR_MESSAGES = {
+  precondition_failed: "Tesla reports an unmet prerequisite. Check app registration and virtual key pairing.",
+  not_supported: "This vehicle does not support the requested signed command. No unsigned command was sent.",
   remote_access_required: "Mobile access is turned off in the car. Turn it on in the car, then try again.",
   payment_required: "Tesla requires payment for this request. Check the Fleet API account's billing.",
   account_locked: "The Tesla account is locked. Contact Tesla to unlock it.",
@@ -1229,11 +1230,12 @@ function signedFailure(
         message: "The car does not recognize this app's key. Pair the virtual key in the Tesla app, then try again.",
       };
     case "remote_access_required":
-      return {
-        code: "command_failed",
-        reason: code,
-        message: "Mobile access is turned off in the car. Turn it on, then try again.",
-      };
+    case "payment_required":
+    case "account_locked":
+    case "incorrect_region":
+    case "precondition_failed":
+    case "not_supported":
+      return { code: "command_failed", reason: code, message: FLEET_ERROR_MESSAGES[code] };
     case "command_rejected":
       return {
         code: "command_failed",
@@ -1261,7 +1263,12 @@ function lockFailureMessage(outcome: Extract<LockOutcome, { ok: false }>): strin
     case "pairing_required":
       return "The car does not recognize this app's key. Pair the virtual key in the Tesla app, then try again.";
     case "remote_access_required":
-      return "Mobile access is turned off in the car. Turn it on, then try again.";
+    case "payment_required":
+    case "account_locked":
+    case "incorrect_region":
+    case "precondition_failed":
+    case "not_supported":
+      return FLEET_ERROR_MESSAGES[outcome.code];
     case "unauthorized":
     case "forbidden":
       return "Tesla rejected the account's permission to send commands.";

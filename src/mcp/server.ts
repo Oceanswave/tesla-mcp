@@ -45,7 +45,7 @@ type ToolDefinition = {
 const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 const COMMAND = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 const READ_SCOPES: ScopeRequirement = { anyOf: ["vehicle_device_data"] };
-const COMMAND_SCOPES: ScopeRequirement = { anyOf: ["vehicle_cmds"] };
+const LOCK_SCOPES: ScopeRequirement = { anyOf: ["vehicle_cmds"], also: "vehicle_device_data" };
 
 const vehicleId = z
   .string()
@@ -296,28 +296,28 @@ export function toolDefinitions(owner: OwnerStub): ToolDefinition[] {
     {
       name: "tesla_lock",
       description:
-        "Lock the car's doors with a signed command. Wakes the car if it is asleep, waits for it to come online, retries, and reads the lock state back; can take a few minutes when the car is asleep. Requires confirm set to true after the user asks. Locking an already locked car is fine. On failure, `reason` says why (for example pairing_required, wake_timeout, still_unlocked). Tesla scope: vehicle_cmds.",
+        "Lock the car's doors with a signed command. Wakes the car if asleep, retries and reads back the lock state. This can take several minutes. Requires confirm set to true after the user asks. Only report locked if confirmed is true. If the lock was accepted but could not be verified, locked is null. On failure, reason says why. Tesla scope: vehicle_cmds, plus vehicle_device_data.",
       inputSchema: z.object({ vehicle_id: vehicleId, confirm, dryRun }).strict(),
       annotations: COMMAND,
-      scopes: COMMAND_SCOPES,
+      scopes: LOCK_SCOPES,
       handler: (input) =>
         commandGate(owner, "lock", input, "lock the car", async () => {
           const locked = await owner.lock({ vehicleId: input.vehicle_id as string | undefined });
           if (!locked.ok) return failure(locked.error);
           const { detail, confirmed } = locked.data;
-          let summary =
-            detail === "already_locked"
+          const summary = !confirmed
+            ? "Tesla accepted the lock command. The lock state is unknown. Check the car before relying on it."
+            : detail === "already_locked"
               ? "The car was already locked."
               : detail === "locked_after_wake"
                 ? "The car woke up and is now locked."
                 : "The car is locked.";
-          if (!confirmed) summary += " Tesla accepted the command, but the car's lock state could not be read back.";
           return result({
             summary,
-            locked: true,
+            locked: confirmed ? true : null,
             confirmed,
             vehicleId: locked.data.vehicleId,
-            detail,
+            detail: confirmed ? detail : "accepted_unconfirmed",
             attempts: locked.data.attempts,
             woke: locked.data.woke,
           });
