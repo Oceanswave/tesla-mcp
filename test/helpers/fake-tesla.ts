@@ -424,6 +424,7 @@ type Responder = (form: URLSearchParams) => Response | Promise<Response>;
 export const ENERGY_SITE_ID = "9007199254740993";
 
 export class FakeTesla {
+  hidePrivate = false;
   readonly vehicleId = randomVehicleId();
   readonly car: FakeCar;
   state: "online" | "asleep" | "offline" = "online";
@@ -559,6 +560,7 @@ export class FakeTesla {
 
   private vehicleJson() {
     return {
+      ...(this.hidePrivate ? { granular_access: { hide_private: true } } : {}),
       id: Number(this.vehicleId),
       id_s: this.vehicleId,
       vin: this.vin,

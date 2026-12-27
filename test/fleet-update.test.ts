@@ -21,6 +21,21 @@ async function fixture(dangerous = false) {
 }
 
 describe("Fleet vehicle discovery and history", () => {
+  it("reports restricted location sharing and refuses a location request locally", async () => {
+    const { tesla, client, call } = await fixture();
+    tesla.hidePrivate = true;
+    expect((await call("tesla_vehicles_list")).structuredContent?.vehicles).toMatchObject([
+      { locationRestricted: true },
+    ]);
+    const denied = await call("tesla_vehicle_data", { endpoints: ["charge_state", "location_data"] });
+    expect(denied.structuredContent).toMatchObject({
+      error: "forbidden",
+      summary: expect.stringMatching(/disabled location sharing/),
+    });
+    expect(tesla.fleetRequests).toHaveLength(1);
+    expect((await call("tesla_vehicle_data", { endpoints: ["charge_state"] })).isError).toBeFalsy();
+    await client.close();
+  });
   it("uses only consecutive pages, deduplicates overlapping results and keeps exact ids", async () => {
     const cars = [new FakeTesla(), new FakeTesla()];
     const records = cars.map((car) => ({ id_s: car.vehicleId, vin: car.vin, state: "asleep" }));

@@ -13,10 +13,9 @@ import {
 } from "../tesla/endpoints";
 import { CommandParamError } from "../tesla/vcp/payloads";
 import { SIGNED_COMMANDS } from "../tesla/vcp/protocol";
+import { SERVER_VERSION } from "../version";
 import { CATALOG, PING_TOOL, summaryText, type ToolSpec } from "./catalog";
 import { type DangerousAction, dangerousCommandsEnabled, gateTools } from "./dangerous";
-
-export const SERVER_VERSION = "0.1.0";
 
 /** Icons advertised in serverInfo (MCP 2025-06+); hosted on evbackroads.com. */
 export const SERVER_ICONS = [
@@ -265,7 +264,7 @@ export function toolDefinitions(owner: OwnerStub): ToolDefinition[] {
     {
       name: "tesla_vehicles_list",
       description:
-        "List the cars on the owner's Tesla account with their id, VIN, name, and whether each is online, asleep, or offline. Does not wake any car. Tesla scope: vehicle_device_data.",
+        "List the cars on the owner's Tesla account with their id, VIN, name and state. locationRestricted is true when Tesla reports the owner has disabled location sharing. Does not wake any car. Tesla scope: vehicle_device_data.",
       inputSchema: z.object({}).strict(),
       annotations: READ,
       scopes: READ_SCOPES,
@@ -277,6 +276,7 @@ export function toolDefinitions(owner: OwnerStub): ToolDefinition[] {
           vin: vehicle.vin,
           name: vehicle.displayName,
           state: vehicle.state,
+          ...(vehicle.locationRestricted ? { locationRestricted: true } : {}),
         }));
         const summary = vehicles.length
           ? vehicles.map((vehicle) => `${vehicle.name ?? "Unnamed car"} is ${vehicle.state}`).join(". ")

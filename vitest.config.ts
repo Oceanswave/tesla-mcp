@@ -40,8 +40,7 @@ export default defineConfig({
           // A host unlike the one test requests use: the redirect URI must come
           // from this var, never from the request.
           OAUTH_REDIRECT_BASE: "https://sign-in.example.net/",
-          // Production enables dangerous commands in wrangler.jsonc; tests pin the
-          // safe default so the gate stays covered.
+          // Always test the safe default, independent of local configuration.
           DANGEROUS_COMMANDS_ENABLED: "false",
         },
       },

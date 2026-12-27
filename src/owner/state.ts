@@ -543,7 +543,7 @@ export class OwnerState extends DurableObject<Env> {
           "vehicle_not_found",
           `DEFAULT_VIN is set to ${configured}, which is not on this Tesla account.${
             vehicles.length ? ` Vehicles: ${choices()}.` : ""
-          } Fix DEFAULT_VIN in wrangler.jsonc or pass vehicle_id.`,
+          } Fix DEFAULT_VIN in the deployment config or pass vehicle_id.`,
         );
       }
       return match;
@@ -829,6 +829,16 @@ export class OwnerState extends DurableObject<Env> {
         let vin: string | undefined;
         if (endpoint.target === "vehicle") {
           const vehicle = await this.resolveVehicle(input.vehicleId);
+          if (vehicle.locationRestricted && scopes.also === "vehicle_location") {
+            return {
+              ok: false,
+              error: {
+                code: "forbidden",
+                message:
+                  "The vehicle owner has disabled location sharing for this driver. Signing in again cannot override this restriction.",
+              },
+            };
+          }
           vehicleId = vehicle.id;
           vin = vehicle.vin;
         } else if (endpoint.target === "energy_site") {

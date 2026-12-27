@@ -7,6 +7,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { bytesFromBase64, bytesToBase64, constantTimeEqual, random16 } from "../../bytes";
 import type { Env } from "../../env";
+import { USER_AGENT } from "../../version";
 import { defaultFetch, type FetchFn, fetchUpstream, mobileAccessDisabled, readBoundedText } from "../http";
 import {
   decryptAesGcmResponse,
@@ -55,7 +56,6 @@ const MAX_HANDSHAKE_ATTEMPTS = 3;
 // attempts so one request cannot loop while a vehicle subsystem stays busy.
 const MAX_COMMAND_ATTEMPTS = 3;
 const COMMAND_RETRY_INTERVAL_MS = 1_000;
-const USER_AGENT = "tesla-mcp/0.1 (+https://github.com/Oceanswave/tesla-mcp)";
 
 const KEY_FAULTS = new Set<number>([MESSAGE_FAULT.UNKNOWN_KEY_ID, MESSAGE_FAULT.INACTIVE_KEY]);
 const STALE_SESSION_FAULTS = new Set<number>([

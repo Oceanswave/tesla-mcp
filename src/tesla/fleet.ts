@@ -2,6 +2,7 @@
 // TeslaVcpSession. This module handles JSON and charging invoice PDFs.
 
 import { bytesFromBase64 } from "../bytes";
+import { USER_AGENT } from "../version";
 import type { FleetRequest } from "./endpoints";
 import {
   defaultFetch,
@@ -51,6 +52,7 @@ export type VehicleSummary = {
   vin: string;
   displayName: string | null;
   state: string;
+  locationRestricted?: true;
 };
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -75,7 +77,13 @@ function parseVehicle(value: unknown): VehicleSummary {
   if (!vehicle || !validVehicleId(id) || !validVIN(vin) || !state) {
     throw new FleetError("bad_response", null);
   }
-  return { id, vin, displayName: shortString(vehicle.display_name, 128), state };
+  return {
+    id,
+    vin,
+    displayName: shortString(vehicle.display_name, 128),
+    state,
+    ...(record(vehicle.granular_access)?.hide_private === true ? { locationRestricted: true as const } : {}),
+  };
 }
 
 export class FleetClient {
@@ -100,6 +108,7 @@ export class FleetClient {
         const vehicle = parseVehicle(entry);
         const previous = vehicles.get(vehicle.id);
         if (previous && previous.vin !== vehicle.vin) throw new FleetError("bad_response", null);
+        if (previous?.locationRestricted) vehicle.locationRestricted = true;
         vehicles.set(vehicle.id, vehicle);
       }
       if (!pagination || pagination.next === null) return [...vehicles.values()];
@@ -159,6 +168,7 @@ export class FleetClient {
           method,
           headers: {
             Authorization: `Bearer ${accessToken}`,
+            "User-Agent": USER_AGENT,
             Accept: format === "pdf" ? "application/pdf, application/json" : "application/json",
             "Content-Type": "application/json",
           },

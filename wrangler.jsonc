@@ -1,4 +1,5 @@
 {
+  // Copy to wrangler.owner.jsonc and edit the ignored copy before deploying.
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "tesla-mcp",
   "main": "src/index.ts",
@@ -22,7 +23,7 @@
   // OAuth front door for /mcp: client registrations, hashed tokens, one-time
   // approval tokens, and failed-passphrase counters. Create it with
   // `npx wrangler kv namespace create OAUTH_KV` and put its id here.
-  "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "c207bed74c1c401cbff966048a4d4aaf" }],
+  "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "REPLACE_WITH_OAUTH_KV_ID" }],
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["OwnerState", "TeslaVcpSession"] }],
   // Non-secret configuration. Secrets are listed in .dev.vars.example and set
   // with `wrangler secret put`.
@@ -31,17 +32,17 @@
     "TESLA_AUTH_TOKEN_URL": "https://fleet-auth.prd.vn.cloud.tesla.com/oauth2/v3/token",
     // Public by definition: Tesla fetches it from
     // /.well-known/appspecific/com.tesla.3p.public-key.pem.
-    "TESLA_PUBLIC_KEY_PEM": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEzU4sPRPe2N2yXYwhSgMjPAVW6Voq\nfHxe3wguACnHbh7buD93WNbnVSvCcPyCBtYRoj3m4MEoOlKtMah7cKH2OQ==\n-----END PUBLIC KEY-----\n",
-    "DANGEROUS_COMMANDS_ENABLED": "true",
+    "TESLA_PUBLIC_KEY_PEM": "",
+    "DANGEROUS_COMMANDS_ENABLED": "false",
     // Where Tesla sends the browser after sign-in: /login and /callback use
     // `${OAUTH_REDIRECT_BASE}/callback`, which must be registered in the
     // developer app. Never derived from the request host.
-    "OAUTH_REDIRECT_BASE": "https://tesla-mcp.sean-1b3.workers.dev",
+    "OAUTH_REDIRECT_BASE": "",
     // The car tools use when called without vehicle_id: a VIN or Fleet vehicle
     // id. Empty: the account's only car (more than one car needs vehicle_id).
-    "DEFAULT_VIN": "7G2CEHED3RA011124",
+    "DEFAULT_VIN": "",
     // Extra OAuth redirect URIs, comma separated, beyond the built-in Claude
     // callbacks and http://localhost / http://127.0.0.1 on any port.
-    "OAUTH_EXTRA_REDIRECT_URIS": "https://www.cursor.com/agents/mcp/oauth/callback"
+    "OAUTH_EXTRA_REDIRECT_URIS": ""
   }
 }
