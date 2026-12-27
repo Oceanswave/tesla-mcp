@@ -74,7 +74,7 @@ export function accessTokenClaims(token: string | null): AccessTokenClaims {
       ? scp.split(" ").filter(Boolean)
       : null;
   return {
-    sub: typeof sub === "string" && sub ? sub : null,
+    sub: typeof sub === "string" && sub.trim() && sub.length <= 256 ? sub : null,
     scopes: scopes ? scopes.filter((scope) => /^[A-Za-z0-9_.:-]{1,64}$/.test(scope)) : null,
   };
 }

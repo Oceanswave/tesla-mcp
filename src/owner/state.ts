@@ -11,6 +11,7 @@ import {
   EndpointParamError,
   endpointScopes,
   FLEET_ENDPOINTS,
+  FLEET_SCOPES,
   type FleetEndpointName,
   isFleetEndpointName,
   type ScopeRequirement,
@@ -164,7 +165,10 @@ export class OwnerState extends DurableObject<Env> {
     new Promise((resolve) => setTimeout(resolve, milliseconds));
   fetchFn: FetchFn = defaultFetch;
 
-  private tokenFlight: Promise<string> | null = null;
+  private tokenFlight:
+    | { kind: "access"; promise: Promise<string> }
+    | { kind: "sign_in"; promise: Promise<boolean> }
+    | null = null;
   private refreshCount = 0;
   private lane: Promise<unknown> = Promise.resolve();
   private vehicleCache: { at: number; vehicles: VehicleSummary[] } | null = null;
@@ -292,6 +296,8 @@ export class OwnerState extends DurableObject<Env> {
         this.kvSet("tokens", encrypted);
         this.kvSet("seed_fingerprint", seed);
         this.kvDelete("auth_state");
+        this.vehicleCache = null;
+        this.siteCache = null;
         this.audit({
           source: "system",
           action: "tokens_seeded",
@@ -320,14 +326,16 @@ export class OwnerState extends DurableObject<Env> {
   async getAccessToken(force = false): Promise<string> {
     const refreshesAtCall = this.refreshCount;
     while (this.tokenFlight) {
-      if (!force) return this.tokenFlight;
-      await this.tokenFlight.catch(() => undefined);
+      if (!force && this.tokenFlight.kind === "access") return this.tokenFlight.promise;
+      // A browser sign-in may be for the wrong account. Wait for the
+      // decision, then load the token that actually won.
+      await this.tokenFlight.promise.catch(() => undefined);
       if (this.refreshCount !== refreshesAtCall) force = false;
     }
     const flight: Promise<string> = this.acquireToken(force).finally(() => {
-      if (this.tokenFlight === flight) this.tokenFlight = null;
+      if (this.tokenFlight?.promise === flight) this.tokenFlight = null;
     });
-    this.tokenFlight = flight;
+    this.tokenFlight = { kind: "access", promise: flight };
     return flight;
   }
 
@@ -421,7 +429,7 @@ export class OwnerState extends DurableObject<Env> {
         action: "token_refresh",
         vehicleId: null,
         outcome: "error",
-        detail: `reauth_required ${status} ${errorCode.slice(0, 32)}`,
+        detail: `reauth_required http_${status}`,
       });
       console.error(`[tesla-mcp] reauth_required: Tesla rejected the refresh token (http ${status})`);
       throw new OwnerError("reauth_required", REAUTH_MESSAGE);
@@ -437,6 +445,21 @@ export class OwnerState extends DurableObject<Env> {
       });
       throw new OwnerError("token_refresh_failed", "Tesla sign-in service returned an error. Try again shortly.");
     }
+    // Only a deliberately replaced bootstrap (no prior access token)
+    // may change the owner. An ordinary rotation must keep the subject.
+    const pinned = this.kvGet("account_sub") ?? accessTokenClaims(tokens.accessToken).sub;
+    const next = accessTokenClaims(issued.accessToken).sub;
+    if (pinned && (!next || (tokens.accessToken && next !== pinned))) {
+      this.kvSet("auth_state", "reauth_required");
+      this.audit({
+        source: "system",
+        action: "token_refresh",
+        vehicleId: null,
+        outcome: "denied",
+        detail: "account_mismatch",
+      });
+      throw new OwnerError("reauth_required", REAUTH_MESSAGE);
+    }
     await this.storeTokens(issued, tokens.refreshToken);
     return issued.accessToken;
   }
@@ -447,13 +470,16 @@ export class OwnerState extends DurableObject<Env> {
 
   /** Run a Fleet call; on 401 force exactly one refresh and retry once. */
   private async withToken<T>(call: (accessToken: string) => Promise<T>): Promise<T> {
+    const token = await this.getAccessToken();
+    const generation = this.refreshCount;
     try {
-      return await call(await this.getAccessToken());
+      return await call(token);
     } catch (error) {
       if (!(error instanceof FleetError) || error.code !== "unauthorized") throw error;
     }
     try {
-      return await call(await this.getAccessToken(true));
+      // A late 401 for the old token must not rotate a fresh token again.
+      return await call(await this.getAccessToken(generation === this.refreshCount));
     } catch (error) {
       if (error instanceof FleetError && error.code === "unauthorized") {
         console.error("[tesla-mcp] reauth_required: Fleet API rejected a freshly refreshed token");
@@ -467,9 +493,11 @@ export class OwnerState extends DurableObject<Env> {
     const stub = this.env.TESLA_VCP.get(this.env.TESLA_VCP.idFromName(vin));
     const send = async (accessToken: string) =>
       stub.signedCommand({ vin, accessToken, command, ...(params ? { params } : {}) });
-    const first = await send(await this.getAccessToken());
+    const token = await this.getAccessToken();
+    const generation = this.refreshCount;
+    const first = await send(token);
     if (first.ok || first.error.code !== "unauthorized") return first;
-    return send(await this.getAccessToken(true));
+    return send(await this.getAccessToken(generation === this.refreshCount));
   }
 
   // ---------------------------------------------------------------------------
@@ -1060,9 +1088,19 @@ export class OwnerState extends DurableObject<Env> {
     try {
       await this.tokenKey();
       const bootstrap = this.env.TESLA_BOOTSTRAP_REFRESH_TOKEN?.trim();
-      if (bootstrap && this.kvGet("seed_fingerprint") !== (await fingerprint(bootstrap))) {
-        // Seeds and refreshes; a rejected value ends in reauth_required, as on any request.
-        await this.getAccessToken().catch(() => undefined);
+      if (
+        bootstrap &&
+        (!this.kvGet("account_sub") || this.kvGet("seed_fingerprint") !== (await fingerprint(bootstrap)))
+      ) {
+        // An outage while establishing the owner must not allow a different
+        // account to claim the server. A rejected refresh can be recovered
+        // by signing in again, as long as any existing pin matches.
+        try {
+          const token = await this.getAccessToken();
+          if (!accessTokenClaims(token).sub) return { ok: false, reason: "exchange_failed" };
+        } catch (error) {
+          if (!(error instanceof OwnerError && error.code === "reauth_required")) throw error;
+        }
       }
       const { status, body } = await this.tokenRequest("browser_sign_in", {
         grant_type: "authorization_code",
@@ -1071,28 +1109,17 @@ export class OwnerState extends DurableObject<Env> {
       });
       const issued = status === 200 ? issuedTokens(body) : null;
       if (!issued?.refreshToken) {
-        const errorCode = typeof body.error === "string" ? body.error : "";
-        console.error(`[tesla-mcp] browser sign-in: Tesla refused the code (http ${status} ${errorCode.slice(0, 32)})`);
+        console.error(`[tesla-mcp] browser sign-in: Tesla refused the code (http ${status})`);
         return { ok: false, reason: "exchange_failed" };
       }
       const claims = accessTokenClaims(issued.accessToken);
-      const current = this.kvGet("account_sub") ?? (await this.storedClaims()).sub;
-      if (current && current !== claims.sub) {
-        this.audit({
-          source: "system",
-          action: "browser_sign_in",
-          vehicleId: null,
-          outcome: "denied",
-          detail: "account_mismatch",
-        });
-        return { ok: false, reason: "account_mismatch" };
-      }
-      while (this.tokenFlight) await this.tokenFlight.catch(() => undefined);
-      const flight: Promise<string> = this.adoptSignIn(issued).finally(() => {
-        if (this.tokenFlight === flight) this.tokenFlight = null;
+      if (!claims.sub) return { ok: false, reason: "exchange_failed" };
+      while (this.tokenFlight) await this.tokenFlight.promise.catch(() => undefined);
+      const flight: Promise<boolean> = this.adoptSignIn(issued, claims.sub).finally(() => {
+        if (this.tokenFlight?.promise === flight) this.tokenFlight = null;
       });
-      this.tokenFlight = flight;
-      await flight;
+      this.tokenFlight = { kind: "sign_in", promise: flight };
+      if (!(await flight)) return { ok: false, reason: "account_mismatch" };
       const scope = typeof body.scope === "string" ? body.scope : (claims.scopes ?? []).join(" ");
       return { ok: true, scope: sanitizeScope(scope) };
     } catch (error) {
@@ -1104,7 +1131,20 @@ export class OwnerState extends DurableObject<Env> {
 
   /** Runs as the token flight. The bootstrap value in place was tried before
    * the exchange, so it never overrides this sign-in; a new value does. */
-  private async adoptSignIn(issued: IssuedTokens): Promise<string> {
+  private async adoptSignIn(issued: IssuedTokens, subject: string): Promise<boolean> {
+    // Check the pin inside the same serialized operation as the write.
+    // A concurrent callback or bootstrap may just have named the account.
+    const current = this.kvGet("account_sub") ?? (await this.storedClaims()).sub;
+    if (current && current !== subject) {
+      this.audit({
+        source: "system",
+        action: "browser_sign_in",
+        vehicleId: null,
+        outcome: "denied",
+        detail: "account_mismatch",
+      });
+      return false;
+    }
     const replaced = this.kvGet("tokens") !== null;
     await this.storeTokens(issued, null);
     this.kvDelete("auth_state");
@@ -1117,7 +1157,7 @@ export class OwnerState extends DurableObject<Env> {
       outcome: "ok",
       detail: replaced ? "replaced stored tokens" : "initial sign-in",
     });
-    return issued.accessToken;
+    return true;
   }
 }
 
@@ -1125,7 +1165,7 @@ export class OwnerState extends DurableObject<Env> {
 function sanitizeScope(scope: string): string {
   return scope
     .split(/\s+/)
-    .filter((name) => /^[A-Za-z0-9_.:-]{1,64}$/.test(name))
+    .filter((name) => FLEET_SCOPES.some((scope) => scope === name))
     .slice(0, 32)
     .join(" ");
 }
