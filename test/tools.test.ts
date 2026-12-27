@@ -219,6 +219,29 @@ describe("signed vehicle commands", () => {
     await client.close();
   });
 
+  it("applies cross-field checks to dry runs and real calls before fetching any account data", async () => {
+    const tesla = new FakeTesla();
+    const spy = tesla.install();
+    const { client, owner } = await connect();
+    for (const [name, args] of [
+      [
+        "tesla_charge_schedule_add",
+        { days_of_week: ["monday"], start_enabled: true, end_enabled: false, latitude: 1, longitude: 2 },
+      ],
+      ["tesla_charge_schedules_remove", { home: false, work: false, other: false }],
+      ["tesla_energy_set_grid_import_export", {}],
+    ] as const) {
+      for (const dryRun of [true, false]) {
+        const reply = (await client.callTool({ name, arguments: { ...args, confirm: true, dryRun } })) as ToolResult;
+        expect(reply.structuredContent?.error, name).toBe("invalid_request");
+        expect(reply.isError).toBe(true);
+      }
+    }
+    expect(spy).not.toHaveBeenCalled();
+    expect((await owner.auditRecent(10)).filter((row) => row.detail === "invalid_request")).toHaveLength(6);
+    await client.close();
+  });
+
   it("passes on the car's own reason when it refuses a command", async () => {
     const tesla = new FakeTesla();
     tesla.car.behaviors = [{ kind: "carserver_error", reason: "is_charging" }];

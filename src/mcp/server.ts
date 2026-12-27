@@ -5,11 +5,14 @@ import type { Env } from "../env";
 import type { AuditRow, EndpointSuccess, OwnerFailure, OwnerResult, OwnerState } from "../owner/state";
 import {
   describeScopes,
+  EndpointParamError,
   endpointScopes,
   FLEET_ENDPOINTS,
   type ScopeRequirement,
   signedCommandScopes,
 } from "../tesla/endpoints";
+import { CommandParamError } from "../tesla/vcp/payloads";
+import { SIGNED_COMMANDS } from "../tesla/vcp/protocol";
 import { CATALOG, PING_TOOL, summaryText, type ToolSpec } from "./catalog";
 import { type DangerousAction, dangerousCommandsEnabled, gateTools } from "./dangerous";
 
@@ -96,6 +99,7 @@ async function commandGate(
   input: Record<string, unknown>,
   describe: string,
   run: () => Promise<CallToolResult>,
+  validate?: () => void,
 ): Promise<CallToolResult> {
   const requested = typeof input.vehicle_id === "string" ? input.vehicle_id : null;
   // The audit log keeps Fleet ids only; a VIN stays out of it.
@@ -115,6 +119,22 @@ async function commandGate(
       },
       true,
     );
+  }
+  try {
+    validate?.();
+  } catch (error) {
+    if (!(error instanceof CommandParamError || error instanceof EndpointParamError)) throw error;
+    await owner.recordAudit({
+      source: "tool",
+      action,
+      vehicleId: vehicle,
+      outcome: "denied",
+      detail: "invalid_request",
+    });
+    return failure({
+      code: "invalid_request",
+      message: `Check the value or combination of parameters for ${error.param}. Nothing was sent to Tesla.`,
+    });
   }
   if (input.dryRun === true) {
     await owner.recordAudit({ source: "tool", action, vehicleId: vehicle, outcome: "ok", detail: "dry_run" });
@@ -164,8 +184,7 @@ function catalogTool(owner: OwnerStub, spec: ToolSpec): ToolDefinition {
     energySiteId: input.energy_site_id as string | undefined,
   });
 
-  const run = async (input: Record<string, unknown>): Promise<CallToolResult> => {
-    const params = specParams(spec, input);
+  const run = async (input: Record<string, unknown>, params = specParams(spec, input)): Promise<CallToolResult> => {
     if (spec.kind === "signed") {
       const sent = await owner.signedVehicleCommand({
         command: spec.command,
@@ -216,7 +235,26 @@ function catalogTool(owner: OwnerStub, spec: ToolSpec): ToolDefinition {
     handler: mutates
       ? (input) => {
           const action = spec.kind === "signed" ? spec.action : (spec.action ?? spec.name);
-          return commandGate(owner, auditAction, input, summaryText(action, input), () => run(input));
+          const params = specParams(spec, input);
+          return commandGate(
+            owner,
+            auditAction,
+            input,
+            summaryText(action, input),
+            () => run(input, params),
+            () => {
+              // Exercise the same cross-field checks as a real call, without
+              // fetching a vehicle/site or signing anything. Discard this build.
+              if (spec.kind === "signed") SIGNED_COMMANDS[spec.command].payload(params);
+              else
+                FLEET_ENDPOINTS[spec.endpoint].build({
+                  vin: "0".repeat(17),
+                  vehicleId: "1",
+                  energySiteId: "1",
+                  params,
+                });
+            },
+          );
         }
       : run,
   };
