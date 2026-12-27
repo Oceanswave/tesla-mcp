@@ -3,11 +3,17 @@
 /** Every tool behind DANGEROUS_COMMANDS_ENABLED, written out so adding or
  * ungating one is a deliberate test change. */
 export const DANGEROUS_TOOLS = [
+  "tesla_account_share_invite_redeem",
   "tesla_charge_port_open",
   "tesla_erase_user_data",
   "tesla_frunk_open",
   "tesla_guest_mode_set",
   "tesla_homelink_trigger",
+  "tesla_parental_controls_activate",
+  "tesla_parental_controls_clear_pin_admin",
+  "tesla_parental_controls_deactivate",
+  "tesla_parental_controls_enable_setting",
+  "tesla_parental_controls_set_speed_limit",
   "tesla_pin_to_drive_clear_admin",
   "tesla_pin_to_drive_reset",
   "tesla_pin_to_drive_set",

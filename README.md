@@ -7,33 +7,32 @@ closures, media, security settings, navigation, and energy settings. The server 
 own: anything recurring, such as a nightly lock, is run by the caller (see
 [Locking on a schedule](#locking-on-a-schedule)).
 
-Vehicle commands are sent as signed Vehicle Command Protocol messages (VCSEC for locks and closures, infotainment for
-the rest), so they work on vehicles that require Tesla's command signing. The signer is a WebCrypto port checked byte
-for byte against Tesla's Go implementation: every command payload, both domains' handshakes and signatures, and the
-encrypted replies. [GAP.md](GAP.md) maps every Tesla capability to a tool, or says why there is none.
+Signed commands use Tesla's Vehicle Command Protocol. Cars that advertise detached AES-GCM support
+receive encrypted infotainment commands. The Go conformance suite checks the payloads, handshakes,
+signatures and encrypted replies. A few controls only have Fleet REST endpoints. Vehicles that require
+signing can refuse those requests. The server never retries a rejected signed command over REST.
+[GAP.md](GAP.md) maps the implementation to the published API and the Go library.
 
-**Status: owner-only MVP.** One owner, one Tesla account. `/mcp` accepts the static `MCP_BEARER_TOKEN` or an access
-token from the server's own OAuth front door, which the owner approves with a passphrase (see
-[Connecting MCP clients](#connecting-mcp-clients)).
+One owner connects one Tesla account. `/mcp` accepts the shared `MCP_BEARER_TOKEN` or an OAuth access
+token issued after the owner approves a client. See [Connecting MCP clients](#connecting-mcp-clients).
 
 ## Tools
 
-126 tools. **101** are registered by default; the **25** marked dangerous exist only when
-`DANGEROUS_COMMANDS_ENABLED` is `"true"`. Every _command_ needs `confirm: true` and accepts `dryRun: true`; _read_
-tools take neither and never wake the car. Vehicle tools take an optional `vehicle_id` (the car's id or VIN) and
-energy tools an optional `energy_site_id`. Left out, vehicle tools use `DEFAULT_VIN` if it is set, otherwise the
-account's only car; energy tools use the account's only site. Each tool's description names the Tesla OAuth
-scope it needs; see [Scopes](#scopes).
+The server exposes **108 tools by default**. Enabling `DANGEROUS_COMMANDS_ENABLED` with the string
+`"true"` adds **31** for a total of **139**. Every command requires `confirm: true` and supports `dryRun: true`.
+Reads take neither flag and never wake the car. Vehicle tools accept a Fleet id or VIN as `vehicle_id`.
+The default is `DEFAULT_VIN` or the only vehicle on the account. Energy tools accept `energy_site_id`,
+which is optional when the account has one site. See [Scopes](#scopes) for access requirements.
 
 ### Core
 
 | Tool                   | Kind    | What it does                                                                                                                                                                                                                                |
 | ---------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `tesla_vehicles_list`  | read    | List the cars on the owner's Tesla account with their id, VIN, name, and whether each is online, asleep, or offline.                                                                                                                        |
+| `tesla_vehicles_list`  | read    | List every vehicle by Fleet id, VIN, name and state. locationRestricted marks shares that withhold location.                                                                                                                                |
 | `tesla_vehicle_status` | read    | Get the car's current status: online or asleep, and when online whether it is locked, which doors, trunks, or windows are open, battery percent, range, charging state, inside and outside temperature, climate, Sentry Mode, and odometer. |
 | `tesla_wake`           | command | Wake the car so it can report status or take commands.                                                                                                                                                                                      |
-| `tesla_lock`           | command | Lock the car's doors with a signed command.                                                                                                                                                                                                 |
-| `tesla_auth_status`    | read    | Report whether the server's Tesla sign-in works (authState ok, reauth_required, or not_configured) and, when ok, the OAuth scopes the sign-in grants.                                                                                       |
+| `tesla_lock`           | command | Lock with wake and retry. Only confirmed=true means the car reported locked.                                                                                                                                                                |
+| `tesla_auth_status`    | read    | Report stored sign-in state and granted scopes without calling Tesla.                                                                                                                                                                       |
 | `tesla_audit_recent`   | read    | Show the most recent entries in the audit log of commands, wakes, and sign-in events, newest first.                                                                                                                                         |
 | `tesla_vehicle_ping`   | read    | Check that the car is online and accepts this server's signed commands (its virtual key is paired) by sending a signed no-op.                                                                                                               |
 
@@ -54,6 +53,7 @@ scope it needs; see [Scopes](#scopes).
 | `tesla_windows_close` | command                | Close all windows.                                                              |
 | `tesla_sunroof_vent`  | command, **dangerous** | Vent the sunroof, on cars with a powered sunroof.                               |
 | `tesla_sunroof_close` | command                | Close the sunroof, on cars with a powered sunroof.                              |
+| `tesla_sunroof_stop`  | command                | Stop a powered sunroof in its current position. Fleet REST only.                |
 | `tesla_honk_horn`     | command                | Honk the horn once.                                                             |
 | `tesla_flash_lights`  | command                | Flash the headlights once.                                                      |
 
@@ -73,6 +73,8 @@ scope it needs; see [Scopes](#scopes).
 | `tesla_seat_cooler_set`                        | command | Set a front seat's ventilation (cooling) level, on cars with ventilated seats.       |
 | `tesla_seat_auto_climate_set`                  | command | Turn automatic seat heating and cooling on or off for a front seat.                  |
 | `tesla_steering_wheel_heater_set`              | command | Turn the steering wheel heater on or off.                                            |
+| `tesla_steering_wheel_auto_heat_set`           | command | Set automatic steering wheel heating. Fleet REST only.                               |
+| `tesla_steering_wheel_heater_set_level`        | command | Select off, low or high steering wheel heat. Fleet REST only.                        |
 
 ### Charging and schedules
 
@@ -113,39 +115,47 @@ scope it needs; see [Scopes](#scopes).
 
 ### Security, access, and settings
 
-| Tool                                | Kind                   | What it does                                                                                      |
-| ----------------------------------- | ---------------------- | ------------------------------------------------------------------------------------------------- |
-| `tesla_sentry_mode_on`              | command                | Turn Sentry Mode on.                                                                              |
-| `tesla_sentry_mode_off`             | command, **dangerous** | Turn Sentry Mode off.                                                                             |
-| `tesla_valet_mode_on`               | command, **dangerous** | Turn Valet Mode on with a four-digit PIN.                                                         |
-| `tesla_valet_mode_off`              | command, **dangerous** | Turn Valet Mode off.                                                                              |
-| `tesla_valet_pin_reset`             | command, **dangerous** | Clear the Valet Mode PIN.                                                                         |
-| `tesla_pin_to_drive_set`            | command, **dangerous** | Turn PIN to Drive on (with a new four-digit PIN) or off (with the current PIN).                   |
-| `tesla_pin_to_drive_reset`          | command, **dangerous** | Reset the PIN to Drive PIN (owner and fleet manager only).                                        |
-| `tesla_pin_to_drive_clear_admin`    | command, **dangerous** | Turn off PIN to Drive and clear its PIN without the PIN (owner and fleet manager only).           |
-| `tesla_speed_limit_activate`        | command, **dangerous** | Turn Speed Limit Mode on with its four-digit PIN.                                                 |
-| `tesla_speed_limit_deactivate`      | command, **dangerous** | Turn Speed Limit Mode off with its four-digit PIN.                                                |
-| `tesla_speed_limit_set`             | command, **dangerous** | Set the Speed Limit Mode maximum speed, 50 to 120 mph.                                            |
-| `tesla_speed_limit_clear_pin`       | command, **dangerous** | Clear the Speed Limit Mode PIN (also turns Speed Limit Mode off).                                 |
-| `tesla_speed_limit_clear_pin_admin` | command, **dangerous** | Clear the Speed Limit Mode PIN without the PIN (owner and fleet manager only; firmware 2023.38+). |
-| `tesla_guest_mode_set`              | command, **dangerous** | Turn Guest Mode on or off.                                                                        |
-| `tesla_erase_user_data`             | command, **dangerous** | Erase user data (profiles, settings, linked accounts) from the car.                               |
-| `tesla_homelink_trigger`            | command, **dangerous** | Trigger HomeLink (garage door or gate).                                                           |
-| `tesla_software_update_schedule`    | command, **dangerous** | Schedule installing a downloaded software update after a delay in seconds (0 = now).              |
-| `tesla_software_update_cancel`      | command                | Cancel a scheduled software update that has not started installing.                               |
-| `tesla_vehicle_set_name`            | command                | Rename the car.                                                                                   |
+| Tool                                      | Kind                   | What it does                                                                                      |
+| ----------------------------------------- | ---------------------- | ------------------------------------------------------------------------------------------------- |
+| `tesla_sentry_mode_on`                    | command                | Turn Sentry Mode on.                                                                              |
+| `tesla_sentry_mode_off`                   | command, **dangerous** | Turn Sentry Mode off.                                                                             |
+| `tesla_valet_mode_on`                     | command, **dangerous** | Turn Valet Mode on with a four-digit PIN.                                                         |
+| `tesla_valet_mode_off`                    | command, **dangerous** | Turn Valet Mode off.                                                                              |
+| `tesla_valet_pin_reset`                   | command, **dangerous** | Clear the Valet Mode PIN.                                                                         |
+| `tesla_pin_to_drive_set`                  | command, **dangerous** | Turn PIN to Drive on (with a new four-digit PIN) or off (with the current PIN).                   |
+| `tesla_pin_to_drive_reset`                | command, **dangerous** | Reset the PIN to Drive PIN (owner and fleet manager only).                                        |
+| `tesla_pin_to_drive_clear_admin`          | command, **dangerous** | Turn off PIN to Drive and clear its PIN without the PIN (owner and fleet manager only).           |
+| `tesla_speed_limit_activate`              | command, **dangerous** | Turn Speed Limit Mode on with its four-digit PIN.                                                 |
+| `tesla_speed_limit_deactivate`            | command, **dangerous** | Turn Speed Limit Mode off with its four-digit PIN.                                                |
+| `tesla_speed_limit_set`                   | command, **dangerous** | Set the Speed Limit Mode maximum speed, 50 to 120 mph.                                            |
+| `tesla_speed_limit_clear_pin`             | command, **dangerous** | Clear the Speed Limit Mode PIN (also turns Speed Limit Mode off).                                 |
+| `tesla_speed_limit_clear_pin_admin`       | command, **dangerous** | Clear the Speed Limit Mode PIN without the PIN (owner and fleet manager only; firmware 2023.38+). |
+| `tesla_parental_controls_activate`        | command, **dangerous** | Activate configured restrictions with a four-digit PIN.                                           |
+| `tesla_parental_controls_deactivate`      | command, **dangerous** | Deactivate restrictions using the PIN. The saved PIN remains in place.                            |
+| `tesla_parental_controls_clear_pin_admin` | command, **dangerous** | Clear the Parental Controls PIN as the owner or fleet manager.                                    |
+| `tesla_parental_controls_enable_setting`  | command, **dangerous** | Change one of seven restrictions while Parental Controls are inactive.                            |
+| `tesla_parental_controls_set_speed_limit` | command, **dangerous** | Configure the parental speed cap in mph. Enable the restriction and activate separately.          |
+| `tesla_guest_mode_set`                    | command, **dangerous** | Turn Guest Mode on or off.                                                                        |
+| `tesla_erase_user_data`                   | command, **dangerous** | Erase user data (profiles, settings, linked accounts) from the car.                               |
+| `tesla_homelink_trigger`                  | command, **dangerous** | Trigger HomeLink (garage door or gate).                                                           |
+| `tesla_software_update_schedule`          | command, **dangerous** | Schedule installing a downloaded software update after a delay in seconds (0 = now).              |
+| `tesla_software_update_cancel`            | command                | Cancel a scheduled software update that has not started installing.                               |
+| `tesla_vehicle_set_name`                  | command                | Rename the car.                                                                                   |
 
 ### Vehicle data, sharing, and Fleet Telemetry
 
 | Tool                                          | Kind                   | What it does                                                                                                                                                          |
 | --------------------------------------------- | ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tesla_vehicle_info`                          | read                   | Read the Fleet record, including connectivity and sharing restrictions, without requesting live status.                                                               |
 | `tesla_vehicle_data`                          | read                   | Live vehicle data from the categories you name (vehicle_data).                                                                                                        |
 | `tesla_vehicle_data_cached`                   | read                   | The last data the car reported, even while it is asleep or offline (never contacts the car).                                                                          |
 | `tesla_vehicle_mobile_enabled`                | read                   | Whether mobile (remote) access is enabled in the car.                                                                                                                 |
-| `tesla_vehicle_nearby_charging_sites`         | read                   | Superchargers and destination chargers near the car's current location, with availability.                                                                            |
+| `tesla_vehicle_nearby_charging_sites`         | read                   | Find nearby charging sites. Optionally set count, radius in miles and detail.                                                                                         |
 | `tesla_vehicle_recent_alerts`                 | read                   | Recent alerts the car has raised.                                                                                                                                     |
-| `tesla_vehicle_release_notes`                 | read                   | Release notes for the car's installed firmware.                                                                                                                       |
+| `tesla_vehicle_release_notes`                 | read                   | Read installed or staged release notes, optionally by numeric language code.                                                                                          |
 | `tesla_vehicle_service_data`                  | read                   | The car's service status (for example an open service visit).                                                                                                         |
+| `tesla_vehicle_service_history`               | read                   | Page through completed visits during current ownership, newest first.                                                                                                 |
+| `tesla_vehicle_service_history_visit`         | read                   | Read work items and invoice totals for a service_visit_id. Cost may be null.                                                                                          |
 | `tesla_vehicle_fleet_status`                  | read                   | Firmware version, whether signed commands are required, Fleet Telemetry version, and the number of keys.                                                              |
 | `tesla_vehicle_options`                       | read                   | The car's option and configuration details.                                                                                                                           |
 | `tesla_vehicle_warranty`                      | read                   | Warranty information for the car.                                                                                                                                     |
@@ -157,7 +167,7 @@ scope it needs; see [Scopes](#scopes).
 | `tesla_vehicle_fleet_telemetry_config_delete` | command                | Remove this app's Fleet Telemetry streaming configuration from the car.                                                                                               |
 | `tesla_vehicle_drivers_list`                  | read                   | Drivers who have access to the car through sharing (owner only).                                                                                                      |
 | `tesla_vehicle_driver_remove`                 | command                | Remove a shared driver's access to the car.                                                                                                                           |
-| `tesla_vehicle_share_invites_list`            | read                   | Active invitations to share the car.                                                                                                                                  |
+| `tesla_vehicle_share_invites_list`            | read                   | Page through active share invitations for the car (up to 25 per page).                                                                                                |
 | `tesla_vehicle_share_invite_create`           | command, **dangerous** | Create a single-use invitation link (valid 24 hours) that gives whoever redeems it driver access to the car in the Tesla app, including location and remote commands. |
 | `tesla_vehicle_share_invite_revoke`           | command                | Revoke a share invitation so its link no longer works.                                                                                                                |
 
@@ -193,21 +203,37 @@ scope it needs; see [Scopes](#scopes).
 
 ### Account
 
-| Tool                           | Kind | What it does                                                                                      |
-| ------------------------------ | ---- | ------------------------------------------------------------------------------------------------- |
-| `tesla_account_products`       | read | Every vehicle and energy product on the account, with energy_site_id values for the energy tools. |
-| `tesla_account_me`             | read | The signed-in account's profile summary.                                                          |
-| `tesla_account_region`         | read | The account's region and its Fleet API base URL.                                                  |
-| `tesla_account_orders`         | read | The account's active vehicle orders.                                                              |
-| `tesla_account_feature_config` | read | Feature flags Tesla sets for the account.                                                         |
+| Tool                                | Kind                   | What it does                                                                                      |
+| ----------------------------------- | ---------------------- | ------------------------------------------------------------------------------------------------- |
+| `tesla_account_products`            | read                   | Every vehicle and energy product on the account, with energy_site_id values for the energy tools. |
+| `tesla_account_charging_invoice`    | read                   | Fetch a charging invoice PDF by content_id as an embedded resource (up to 2 MiB).                 |
+| `tesla_account_share_invite_redeem` | command, **dangerous** | Accept a single-use invitation to join another vehicle as a driver.                               |
+| `tesla_account_me`                  | read                   | The signed-in account's profile summary.                                                          |
+| `tesla_account_region`              | read                   | The account's region and its Fleet API base URL.                                                  |
+| `tesla_account_orders`              | read                   | The account's active vehicle orders.                                                              |
+| `tesla_account_feature_config`      | read                   | Feature flags Tesla sets for the account.                                                         |
+
+### History, invoices and access
+
+- Use `page` and `per_page` with `tesla_vehicle_service_history`. Keep following `pagination.next` until
+  it is null, even on empty pages. Deduplicate by `service_visit_id` and pass that id unchanged to
+  `tesla_vehicle_service_history_visit`. Large ids arrive as strings. Tesla can withhold costs and work items.
+- Pass a charging session's `invoices.contentId` as `content_id` to `tesla_account_charging_invoice`.
+  The MCP response includes a PDF resource in `content`. The structured result gives its type and size.
+  Invoices, service records, invitation links and codes can contain private information.
+- Energy, backup and charge history require `start_date` and `end_date` with RFC 3339 offsets and an
+  IANA `time_zone`. Energy and backup history also require `period`.
+- A driver with `locationRestricted: true` cannot request `location_data` even with a location grant.
+  The owner must change sharing permissions. Reauthorizing the same client cannot lift this restriction.
 
 ## Safety model
 
 - **Confirmation required.** Every state-changing tool refuses to act unless called with `confirm: true`, and
-  accepts `dryRun: true` to describe the action without contacting the car. Refusals are audited.
+  accepts `dryRun: true` to validate inputs locally, including cross-field rules. A dry run does not check
+  vehicle membership, live state or firmware support. Refusals are audited.
 - **Dangerous commands are off by default.** Unlock, remote start, opening the trunk, frunk, tonneau, windows,
-  sunroof, or charge port, turning Sentry Mode off, Valet Mode, PIN to Drive, Speed Limit Mode, Guest Mode, data
-  erase, HomeLink, scheduling a software update, and creating a share invite are only registered when
+  sunroof, or charge port, turning Sentry Mode off, Valet Mode, PIN to Drive, Speed Limit Mode, Parental Controls, Guest Mode, data
+  erase, HomeLink, scheduling a software update, and creating or accepting a share invite are only registered when
   `DANGEROUS_COMMANDS_ENABLED` is exactly `"true"` (default `"false"`). The server checks the same flag again before
   sending any of them.
 - **Never wakes implicitly.** Reads report "asleep" instead of waking the car, and commands to an asleep car fail
@@ -222,13 +248,14 @@ scope it needs; see [Scopes](#scopes).
 
 ## Locking
 
-`tesla_lock` (with `confirm: true`) is the one lock, for assistants and scripts alike. If the car is asleep or
-offline it is woken and polled until online (up to about 90 seconds), and the lock is retried, up to 4 attempts
-within 7 minutes. Failures Tesla marks as not retryable stop at once. If a lock response is lost, the car's lock state
-is checked instead of sending the lock again. After Tesla accepts the lock, the car's lock state is read back; a car
-that still reports unlocked gets another attempt. The result says `locked`, `confirmed` (the car itself reported
-locked), `woke`, and `attempts`. A failure carries `error` and a specific `reason` such as `pairing_required`,
-`wake_timeout`, `still_unlocked`, or `reauth_required`.
+`tesla_lock` wakes an offline car when necessary and polls for up to 90 seconds per wake. It starts
+at most four lock attempts within seven minutes. A call already in progress can finish later.
+After a lost response it only retries if the car reports unlocked. A later failed read never erases
+a definite unlocked result.
+
+A verified lock returns `locked: true` and `confirmed: true`. If Tesla accepted a command but the state is
+unavailable, the tool returns `locked: null`, `confirmed: false` and `detail: "accepted_unconfirmed"`.
+Check the car before relying on it. Failures include an `error` and, for command failures, a `reason`.
 
 ## Locking on a schedule
 
@@ -240,13 +267,9 @@ created for the job):
 1. Optionally call `tesla_auth_status`. If `authState` is `reauth_required`, alert the owner to sign in again
    (below) instead of trying to lock.
 2. Call `tesla_lock` with `{"confirm": true}` (and `vehicle_id` if the account has more than one car and
-   `DEFAULT_VIN` is not set). Allow the
-   call up to about 8 minutes: an asleep car is woken and retried within the 7-minute budget.
-3. Treat `locked: true` as success; `confirmed: false` means Tesla accepted the lock but the car's state could not
-   be read back. On `isError`, alert on `error` and `reason` (for example `reauth_required`, `pairing_required`,
-   `wake_timeout`, `still_unlocked`). Do not loop on failures: the tool has already retried.
-
-Every call is in the audit log (`tesla_audit_recent`).
+   `DEFAULT_VIN` is not set). Allow for the seven-minute budget and an in-flight request.
+3. Require `confirmed: true` for success. Alert the owner on an unconfirmed lock or an error.
+   Report `error` and `reason` when available. Avoid immediate retries after an uncertain outcome.
 
 ## Scopes
 
@@ -255,24 +278,39 @@ earlier, narrower grant is widened:
 `openid offline_access vehicle_device_data vehicle_cmds vehicle_location vehicle_charging_cmds user_data energy_device_data energy_cmds`.
 Your developer app must allow each of them (tick them in the developer portal), or Tesla grants fewer. Tesla may
 also let the owner untick some on its consent page. `tesla_auth_status` lists the scopes the stored sign-in
-actually has. `openid offline_access vehicle_device_data vehicle_cmds` covers every vehicle tool except
-`tesla_vehicle_charging_history` and location data. The rest need:
+actually has. Vehicle discovery, status, wake and orders use `vehicle_device_data`. Lock needs this
+scope as well as `vehicle_cmds`. The latter covers mobile access status, driver sharing and vehicle commands.
+Tesla accepts either command scope for charging and preconditioning schedules.
 
-| Scope                   | Tools                                                                                              |
-| ----------------------- | -------------------------------------------------------------------------------------------------- |
-| `vehicle_location`      | `tesla_vehicle_data` with `location_data`                                                          |
-| `vehicle_charging_cmds` | `tesla_vehicle_charging_history`                                                                   |
-| `user_data`             | `tesla_account_me`, `tesla_account_region`, `tesla_account_orders`, `tesla_account_feature_config` |
-| `energy_device_data`    | the `tesla_energy_*` read tools                                                                    |
-| `energy_cmds`           | the `tesla_energy_set_*` tools                                                                     |
+| Scope                   | Tools                                                                 |
+| ----------------------- | --------------------------------------------------------------------- |
+| `vehicle_location`      | `tesla_vehicle_data` when requesting `location_data`                  |
+| `vehicle_charging_cmds` | `tesla_vehicle_charging_history` and `tesla_account_charging_invoice` |
+| `user_data`             | `tesla_account_me` and `tesla_account_feature_config`                 |
+| `energy_device_data`    | Energy reads                                                          |
+| `energy_cmds`           | Energy settings                                                       |
 
-Without them those tools fail with `forbidden` and name the missing scope. A refresh token from elsewhere
+`tesla_account_products` accepts vehicle or energy data access. `tesla_account_region` accepts any of
+the seven product or user scopes.
+
+A `forbidden` response can indicate missing scopes or insufficient product access. A refresh token from elsewhere
 (`TESLA_BOOTSTRAP_REFRESH_TOKEN`) keeps whatever scopes it was issued with. [GAP.md](GAP.md) has the full mapping.
 
 ## Self-hosting
 
 You need a Tesla developer account, a Cloudflare account, and a domain you control (Tesla fetches your public key
-from it). Node 22 or newer.
+from it). Use a Node release supported by `package.json` and run `npm ci`.
+
+**Keep deployment settings local.** For a new installation, copy the template once.
+
+```sh
+cp -n wrangler.jsonc wrangler.owner.jsonc
+```
+
+Edit the ignored `wrangler.owner.jsonc`. The tracked template has empty owner fields, a placeholder KV id
+and dangerous commands disabled. On upgrades, keep the existing KV namespace, Durable Object bindings,
+public key, redirect settings, default vehicle and feature flags. Never put secrets in either file.
+Use the same local config for all Wrangler operations on this Worker.
 
 1. **Create a Tesla developer application** at [developer.tesla.com](https://developer.tesla.com). Set the allowed
    origin to `https://<your-domain>` and the redirect URI to `https://<your-domain>/callback`, the same value
@@ -288,7 +326,7 @@ from it). Node 22 or newer.
    openssl ec -in private-key.pem -pubout -out public-key.pem
    ```
 
-3. **Publish the public key.** Put the contents of `public-key.pem` in `TESLA_PUBLIC_KEY_PEM` in `wrangler.jsonc`
+3. **Publish the public key.** Put the contents of `public-key.pem` in `TESLA_PUBLIC_KEY_PEM` in `wrangler.owner.jsonc`
    (newlines as `\n`). After deploying, it is served at
    `https://<your-domain>/.well-known/appspecific/com.tesla.3p.public-key.pem`. If your account is outside North
    America, change `TESLA_FLEET_BASE_URL` to your region's Fleet API host. Set `OAUTH_REDIRECT_BASE` to
@@ -300,27 +338,27 @@ from it). Node 22 or newer.
 4. **Set secrets** (see `.dev.vars.example` for what each one is):
 
    ```sh
-   npx wrangler secret put MCP_BEARER_TOKEN
-   npx wrangler secret put TESLA_CLIENT_ID
-   npx wrangler secret put TESLA_CLIENT_SECRET
+   npx wrangler secret put MCP_BEARER_TOKEN --config wrangler.owner.jsonc
+   npx wrangler secret put TESLA_CLIENT_ID --config wrangler.owner.jsonc
+   npx wrangler secret put TESLA_CLIENT_SECRET --config wrangler.owner.jsonc
    openssl pkcs8 -topk8 -nocrypt -in private-key.pem -outform DER | base64 | tr -d '\n' \
-     | npx wrangler secret put TESLA_COMMAND_PRIVATE_KEY_PKCS8_B64
-   openssl rand -base64 32 | npx wrangler secret put TOKEN_ENCRYPTION_KEY
-   npx wrangler secret put TESLA_BOOTSTRAP_REFRESH_TOKEN   # optional, see step 7
-   npx wrangler secret put OAUTH_ADMIN_PASSPHRASE          # approves OAuth clients at /authorize
+     | npx wrangler secret put TESLA_COMMAND_PRIVATE_KEY_PKCS8_B64 --config wrangler.owner.jsonc
+   openssl rand -base64 32 | npx wrangler secret put TOKEN_ENCRYPTION_KEY --config wrangler.owner.jsonc
+   npx wrangler secret put TESLA_BOOTSTRAP_REFRESH_TOKEN --config wrangler.owner.jsonc   # optional, see step 7
+   npx wrangler secret put OAUTH_ADMIN_PASSPHRASE --config wrangler.owner.jsonc          # approves OAuth clients at /authorize
    ```
 
    Choose a long passphrase for `OAUTH_ADMIN_PASSPHRASE` (for example `openssl rand -base64 24`) and keep it in a
    password manager: anyone who knows it can connect an MCP client. Without it, `/authorize` refuses every request.
 
-   **Create the OAuth KV namespace** and put the id it prints into `kv_namespaces` in `wrangler.jsonc` (replacing
+   **Create the OAuth KV namespace** and put the id it prints into `kv_namespaces` in `wrangler.owner.jsonc` (replacing
    `REPLACE_WITH_OAUTH_KV_ID`):
 
    ```sh
-   npx wrangler kv namespace create OAUTH_KV
+   npx wrangler kv namespace create OAUTH_KV --config wrangler.owner.jsonc
    ```
 
-5. **Deploy** with `npm ci && npx wrangler deploy`, then attach your domain to the Worker (Workers & Pages → your
+5. **Deploy** with `npx wrangler deploy --config wrangler.owner.jsonc --keep-vars`, then attach your domain to the Worker (Workers & Pages → your
    Worker → Domains & Routes → Custom domain). You can smoke-test `/healthz` on your workers.dev URL first, but
    Tesla registration needs your own domain.
 
@@ -340,22 +378,23 @@ from it). Node 22 or newer.
    scopes. Tesla sends you back to `/callback`, which exchanges the code, stores the tokens encrypted (replacing
    any stored ones), and shows `Tesla sign-in updated, scopes: ...` with the scopes Tesla granted. The link from
    `/login` works once, for ten minutes. The redirect URI sent to Tesla is `${OAUTH_REDIRECT_BASE}/callback`, from the
-   non-secret `OAUTH_REDIRECT_BASE` var in `wrangler.jsonc` (an https URL; a trailing slash is dropped). It is
+   non-secret `OAUTH_REDIRECT_BASE` var in `wrangler.owner.jsonc` (an https URL; a trailing slash is dropped). It is
    never taken from the request host, and it must match a redirect URI in the developer app exactly. Tesla
    rotates refresh tokens and the Worker keeps the newest, so do not share this sign-in with another Tesla tool:
    whichever one refreshes second is locked out.
 
-   `/login` is public, so the server remembers which Tesla account its tokens belong to (the access token's
+   `/login` is public. The server remembers which Tesla account its tokens belong to (the access token's
    `sub`), and `/callback` refuses any other account and changes nothing. A `TESLA_BOOTSTRAP_REFRESH_TOKEN` not
    used yet is tried before the code, so it names the account first. On a server that has never held a token,
-   the first sign-in names the account: sign in right after the first deploy (or set the bootstrap token). To move
+   the first successful sign-in claims the account. Seed it before granting public access or restrict access
+   until you complete the first sign-in. Browser grants need a usable account subject. To move
    the server to another account, set a refresh token for it with `TESLA_BOOTSTRAP_REFRESH_TOKEN` (below).
 
    Instead of the browser, you can complete Tesla's authorization-code flow elsewhere and store the refresh token
-   with `npx wrangler secret put TESLA_BOOTSTRAP_REFRESH_TOKEN`. It seeds the encrypted token store once per
+   with `npx wrangler secret put TESLA_BOOTSTRAP_REFRESH_TOKEN --config wrangler.owner.jsonc`. It seeds the encrypted token store once per
    distinct value; a browser sign-in supersedes the value set at the time.
 
-   **Moving sign-in to another domain.** Set `OAUTH_REDIRECT_BASE` in `wrangler.jsonc` to the new
+   **Moving sign-in to another domain.** Set `OAUTH_REDIRECT_BASE` in `wrangler.owner.jsonc` to the new
    `https://<base>` and deploy, register `https://<base>/callback` as a redirect URI (and the origin as an allowed
    origin) in the developer app at developer.tesla.com, and route the domain to the Worker (Domains & Routes →
    Custom domain). A `/login` link opened before the change no longer completes; start again at `/login`. If the
@@ -363,8 +402,7 @@ from it). Node 22 or newer.
 
    **Signing in again (`reauth_required`).** If Tesla rejects the stored sign-in (a revoked or expired refresh
    token), every tool fails with `reauth_required`, a code-only error is logged, and no further refreshes are tried.
-   Open `https://<your-domain>/login` again. Alternatively, run `npx wrangler secret put
-   TESLA_BOOTSTRAP_REFRESH_TOKEN` with a new refresh token: any value that has not been seeded before replaces the
+   Open `https://<your-domain>/login` again. Alternatively, run `npx wrangler secret put TESLA_BOOTSTRAP_REFRESH_TOKEN --config wrangler.owner.jsonc` with a new refresh token: any value that has not been seeded before replaces the
    stored tokens on the next request; setting the same value again does nothing.
 
 8. **Pair the virtual key with the car.** On the phone with the Tesla app, open `https://tesla.com/_ak/<your-domain>`
@@ -407,13 +445,12 @@ wrong passphrases from one IP, that IP is refused for 15 minutes. Only approve a
 
 ### Claude (custom connector)
 
-In Claude, add a custom connector with the URL `https://tesla-mcp.sean-1b3.workers.dev/mcp` (or
-`https://<your-domain>/mcp` for your own deployment). Then either:
+In Claude, use `https://<your-domain>/mcp` for the custom connector.
 
-- **Dynamic registration:** leave the OAuth client ID and secret empty. Claude registers itself at `/register`,
-  opens `/authorize`, and you type `OAUTH_ADMIN_PASSPHRASE` to approve; or
-- **Static client:** create one (below) with the default redirect URIs, and paste its `client_id` and
-  `client_secret` into the connector's advanced settings. You still approve once at `/authorize`.
+- For dynamic registration leave the OAuth client ID and secret empty. Claude registers at `/register`.
+  Enter `OAUTH_ADMIN_PASSPHRASE` at `/authorize` to approve.
+- For a static client, create one with the default redirect URIs. Paste the client id and secret into the
+  connector's advanced settings. Approve it once at `/authorize`.
 
 ### Static clients (one per agent)
 
@@ -447,7 +484,7 @@ Registration (`/register` and `/admin/clients`) and every `/authorize` request a
 
 - `https://claude.ai/api/mcp/auth_callback` and `https://claude.com/api/mcp/auth_callback`;
 - `http://localhost:<any port>/<any path>` and `http://127.0.0.1:<any port>/<any path>`, for local MCP clients;
-- any URI listed, comma separated and matched exactly, in the `OAUTH_EXTRA_REDIRECT_URIS` var in `wrangler.jsonc`.
+- any URI listed, comma separated and matched exactly, in the `OAUTH_EXTRA_REDIRECT_URIS` var in `wrangler.owner.jsonc`.
 
 Removing a URI from `OAUTH_EXTRA_REDIRECT_URIS` stops `/authorize` from using it for clients registered earlier too.
 
@@ -471,6 +508,9 @@ a pinned commit of `teslamotors/vehicle-command`:
   the response request hash, and AES-GCM reply decryption, in both domains, through Tesla's Signer and Verifier.
 - `test/vectors/vcp-commands.json`: the payload of every signed command, byte for byte, as Tesla's own
   `pkg/vehicle` methods build it.
+
+The infotainment fixtures exercise both the conventional HMAC request and negotiated detached AES-GCM.
+`/healthz` and MCP initialization report the release version from `package.json`.
 
 CI runs it as the `go-conformance` job. Without a local Go, `docker run --rm -v "$PWD":/repo:ro -w /repo
 golang:1.27.3 bash conformance/run.sh` works too.

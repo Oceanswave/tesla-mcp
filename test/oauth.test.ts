@@ -1,7 +1,7 @@
 import { createExecutionContext, SELF } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { bytesToBase64, sha256 } from "../src/bytes";
 import { PASSPHRASE_FAILURE_LIMIT } from "../src/oauth/authorize";
 import { handleRequest } from "../src/routes";
@@ -236,6 +236,18 @@ describe("dynamic client registration", () => {
     for (const uris of [[], "https://claude.ai/api/mcp/auth_callback", ["http://localhost.evil.example/callback"]]) {
       const response = await register(uris);
       expect(response.status, JSON.stringify(uris)).toBe(400);
+    }
+  });
+
+  it("never logs a rejected client's redirect URI", async () => {
+    const privateParameter = crypto.randomUUID();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const response = await register([`https://example.net/redirect?value=${privateParameter}`]);
+      expect(response.status).toBe(400);
+      expect(JSON.stringify(warn.mock.calls).includes(privateParameter)).toBe(false);
+    } finally {
+      warn.mockRestore();
     }
   });
 

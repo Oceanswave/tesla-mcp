@@ -1,6 +1,7 @@
 import { createExecutionContext, SELF } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
+import { version } from "../package.json";
 import { handleRequest, MAX_MCP_BODY_BYTES, PUBLIC_KEY_PATH } from "../src/routes";
 
 const BASE = "https://tesla-mcp.example";
@@ -41,7 +42,7 @@ describe("routes", () => {
       expect(response.headers.get("Cache-Control")).toBe("no-store");
       expect(await response.text()).not.toMatch(/workers\.dev/);
     }
-    expect(await (await SELF.fetch(`${BASE}/healthz`)).json()).toEqual({ status: "ok", service: "tesla-mcp" });
+    expect(await (await SELF.fetch(`${BASE}/healthz`)).json()).toEqual({ status: "ok", service: "tesla-mcp", version });
   });
 
   it("returns 404 for everything else", async () => {
@@ -73,6 +74,7 @@ describe("/mcp authentication", () => {
       raw.startsWith("{") ? raw : (raw.split("\n").find((line) => line.startsWith("data: ")) ?? "").slice(6),
     );
     expect(body.result.serverInfo.name).toBe("tesla-mcp");
+    expect(body.result.serverInfo.version).toBe(version);
     expect(body.result.serverInfo.icons[0]).toEqual({
       src: "https://www.evbackroads.com/pwa/icon-192.png",
       mimeType: "image/png",

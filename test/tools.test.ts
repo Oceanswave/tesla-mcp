@@ -219,6 +219,29 @@ describe("signed vehicle commands", () => {
     await client.close();
   });
 
+  it("applies cross-field checks to dry runs and real calls before fetching any account data", async () => {
+    const tesla = new FakeTesla();
+    const spy = tesla.install();
+    const { client, owner } = await connect();
+    for (const [name, args] of [
+      [
+        "tesla_charge_schedule_add",
+        { days_of_week: ["monday"], start_enabled: true, end_enabled: false, latitude: 1, longitude: 2 },
+      ],
+      ["tesla_charge_schedules_remove", { home: false, work: false, other: false }],
+      ["tesla_energy_set_grid_import_export", {}],
+    ] as const) {
+      for (const dryRun of [true, false]) {
+        const reply = (await client.callTool({ name, arguments: { ...args, confirm: true, dryRun } })) as ToolResult;
+        expect(reply.structuredContent?.error, name).toBe("invalid_request");
+        expect(reply.isError).toBe(true);
+      }
+    }
+    expect(spy).not.toHaveBeenCalled();
+    expect((await owner.auditRecent(10)).filter((row) => row.detail === "invalid_request")).toHaveLength(6);
+    await client.close();
+  });
+
   it("passes on the car's own reason when it refuses a command", async () => {
     const tesla = new FakeTesla();
     tesla.car.behaviors = [{ kind: "carserver_error", reason: "is_charging" }];
@@ -277,6 +300,7 @@ describe("dangerous commands", () => {
       owner.signedVehicleCommand({ command: "door_unlock" }),
       owner.signedVehicleCommand({ command: "set_sentry_mode", params: { on: false } }),
       owner.signedVehicleCommand({ command: "set_valet_mode", params: { on: true, pin: "1234" } }),
+      owner.signedVehicleCommand({ command: "parental_controls_clear_pin_admin" }),
       owner.fleetEndpoint("share_invite_create"),
     ]) {
       expect(await call).toMatchObject({ ok: false, error: { code: "dangerous_disabled" } });
@@ -286,6 +310,40 @@ describe("dangerous commands", () => {
     expect(await owner.signedVehicleCommand({ command: "set_sentry_mode", params: { on: true } })).toMatchObject({
       ok: true,
     });
+  });
+
+  it("gates every parental command, omits PINs from summaries and audit, and sends Tesla's payloads", async () => {
+    const tesla = new FakeTesla();
+    const fetchSpy = tesla.install();
+    const { client, owner } = await connect({ DANGEROUS_COMMANDS_ENABLED: "true" });
+    const commands = COMMANDS.vectors.filter((v) => v.command.startsWith("parental_controls_"));
+    expect(new Set(commands.map((v) => v.command)).size).toBe(5);
+    for (const v of commands) {
+      const name = `tesla_${v.command}`;
+      const result = (await client.callTool({ name, arguments: v.params })) as ToolResult;
+      expect(result.structuredContent).toMatchObject({ error: "confirmation_required" });
+      const dry = (await client.callTool({
+        name,
+        arguments: { ...v.params, confirm: true, dryRun: true },
+      })) as ToolResult;
+      expect(dry.structuredContent).toMatchObject({ dryRun: true });
+      expect(JSON.stringify([result, dry])).not.toContain("0123");
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+    await runInDurableObject(owner, (instance: OwnerState) => {
+      Object.assign(instance, { env: { ...env, DANGEROUS_COMMANDS_ENABLED: "true" } });
+    });
+    for (const v of commands) {
+      const sent = (await client.callTool({
+        name: `tesla_${v.command}`,
+        arguments: { ...v.params, confirm: true },
+      })) as ToolResult;
+      expect(sent.isError).toBeFalsy();
+      expect(JSON.stringify(sent.structuredContent?.summary)).not.toContain("0123");
+    }
+    expect(tesla.car.received).toEqual(commands.map(({ domain, payload }) => ({ domain, payload })));
+    expect((await owner.auditRecent(100)).every((row) => !row.detail.includes("0123"))).toBe(true);
+    await client.close();
   });
 
   it('work once DANGEROUS_COMMANDS_ENABLED is "true"', async () => {
@@ -421,10 +479,7 @@ describe("Fleet REST tools", () => {
     })) as ToolResult;
     expect(removed.isError).toBeFalsy();
     const request = tesla.fleetRequests.find((entry) => entry.method === "DELETE");
-    expect([request?.path, request?.search]).toEqual([
-      `/api/1/vehicles/${tesla.vehicleId}/drivers`,
-      "?share_user_id=42",
-    ]);
+    expect([request?.path, request?.search]).toEqual([`/api/1/vehicles/${tesla.vin}/drivers`, "?share_user_id=42"]);
     await client.close();
   });
 });
@@ -545,7 +600,12 @@ describe("energy tools", () => {
     const { client } = await connect();
     await client.callTool({
       name: "tesla_energy_history",
-      arguments: { period: "week", start_date: "2026-01-01T00:00:00Z", time_zone: "America/Los_Angeles" },
+      arguments: {
+        period: "week",
+        start_date: "2026-01-01T00:00:00Z",
+        end_date: "2026-01-08T00:00:00Z",
+        time_zone: "America/Los_Angeles",
+      },
     });
     const request = tesla.fleetRequests.find((entry) => entry.path.endsWith("/calendar_history"));
     expect(new URLSearchParams(request?.search)).toEqual(
@@ -553,6 +613,7 @@ describe("energy tools", () => {
         kind: "energy",
         period: "week",
         start_date: "2026-01-01T00:00:00Z",
+        end_date: "2026-01-08T00:00:00Z",
         time_zone: "America/Los_Angeles",
       }),
     );

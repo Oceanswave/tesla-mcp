@@ -1,18 +1,21 @@
 import { type CallToolResult, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { bytesToBase64 } from "../bytes";
 import type { Env } from "../env";
 import type { AuditRow, EndpointSuccess, OwnerFailure, OwnerResult, OwnerState } from "../owner/state";
 import {
   describeScopes,
+  EndpointParamError,
   endpointScopes,
   FLEET_ENDPOINTS,
   type ScopeRequirement,
   signedCommandScopes,
 } from "../tesla/endpoints";
+import { CommandParamError } from "../tesla/vcp/payloads";
+import { SIGNED_COMMANDS } from "../tesla/vcp/protocol";
+import { SERVER_VERSION } from "../version";
 import { CATALOG, PING_TOOL, summaryText, type ToolSpec } from "./catalog";
 import { type DangerousAction, dangerousCommandsEnabled, gateTools } from "./dangerous";
-
-export const SERVER_VERSION = "0.1.0";
 
 /** Icons advertised in serverInfo (MCP 2025-06+); hosted on evbackroads.com. */
 export const SERVER_ICONS = [
@@ -44,7 +47,7 @@ type ToolDefinition = {
 const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 const COMMAND = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 const READ_SCOPES: ScopeRequirement = { anyOf: ["vehicle_device_data"] };
-const COMMAND_SCOPES: ScopeRequirement = { anyOf: ["vehicle_cmds"] };
+const LOCK_SCOPES: ScopeRequirement = { anyOf: ["vehicle_cmds"], also: "vehicle_device_data" };
 
 const vehicleId = z
   .string()
@@ -95,6 +98,7 @@ async function commandGate(
   input: Record<string, unknown>,
   describe: string,
   run: () => Promise<CallToolResult>,
+  validate?: () => void,
 ): Promise<CallToolResult> {
   const requested = typeof input.vehicle_id === "string" ? input.vehicle_id : null;
   // The audit log keeps Fleet ids only; a VIN stays out of it.
@@ -114,6 +118,22 @@ async function commandGate(
       },
       true,
     );
+  }
+  try {
+    validate?.();
+  } catch (error) {
+    if (!(error instanceof CommandParamError || error instanceof EndpointParamError)) throw error;
+    await owner.recordAudit({
+      source: "tool",
+      action,
+      vehicleId: vehicle,
+      outcome: "denied",
+      detail: "invalid_request",
+    });
+    return failure({
+      code: "invalid_request",
+      message: `Check the value or combination of parameters for ${error.param}. Nothing was sent to Tesla.`,
+    });
   }
   if (input.dryRun === true) {
     await owner.recordAudit({ source: "tool", action, vehicleId: vehicle, outcome: "ok", detail: "dry_run" });
@@ -163,8 +183,7 @@ function catalogTool(owner: OwnerStub, spec: ToolSpec): ToolDefinition {
     energySiteId: input.energy_site_id as string | undefined,
   });
 
-  const run = async (input: Record<string, unknown>): Promise<CallToolResult> => {
-    const params = specParams(spec, input);
+  const run = async (input: Record<string, unknown>, params = specParams(spec, input)): Promise<CallToolResult> => {
     if (spec.kind === "signed") {
       const sent = await owner.signedVehicleCommand({
         command: spec.command,
@@ -181,13 +200,25 @@ function catalogTool(owner: OwnerStub, spec: ToolSpec): ToolDefinition {
       params,
     })) as OwnerResult<EndpointSuccess>;
     if (!called.ok) return failure(called.error);
-    const { data, vehicleId: resolvedVehicle, energySiteId: resolvedSite } = called.data;
-    return result({
+    const { data, pagination, pdf, vehicleId: resolvedVehicle, energySiteId: resolvedSite } = called.data;
+    const output = result({
       summary: summaryText(spec.done, input),
       ...(resolvedVehicle ? { vehicleId: resolvedVehicle } : {}),
       ...(resolvedSite ? { energySiteId: resolvedSite } : {}),
       data: data ?? null,
+      ...(pagination ? { pagination } : {}),
     });
+    if (pdf && spec.endpoint === "charging_invoice") {
+      output.content.push({
+        type: "resource",
+        resource: {
+          uri: `tesla-mcp://invoices/${params.content_id}.pdf`,
+          mimeType: "application/pdf",
+          blob: bytesToBase64(pdf),
+        },
+      });
+    }
+    return output;
   };
 
   return {
@@ -203,7 +234,26 @@ function catalogTool(owner: OwnerStub, spec: ToolSpec): ToolDefinition {
     handler: mutates
       ? (input) => {
           const action = spec.kind === "signed" ? spec.action : (spec.action ?? spec.name);
-          return commandGate(owner, auditAction, input, summaryText(action, input), () => run(input));
+          const params = specParams(spec, input);
+          return commandGate(
+            owner,
+            auditAction,
+            input,
+            summaryText(action, input),
+            () => run(input, params),
+            () => {
+              // Exercise the same cross-field checks as a real call, without
+              // fetching a vehicle/site or signing anything. Discard this build.
+              if (spec.kind === "signed") SIGNED_COMMANDS[spec.command].payload(params);
+              else
+                FLEET_ENDPOINTS[spec.endpoint].build({
+                  vin: "0".repeat(17),
+                  vehicleId: "1",
+                  energySiteId: "1",
+                  params,
+                });
+            },
+          );
         }
       : run,
   };
@@ -214,7 +264,7 @@ export function toolDefinitions(owner: OwnerStub): ToolDefinition[] {
     {
       name: "tesla_vehicles_list",
       description:
-        "List the cars on the owner's Tesla account with their id, VIN, name, and whether each is online, asleep, or offline. Does not wake any car. Tesla scope: vehicle_device_data.",
+        "List the cars on the owner's Tesla account with their id, VIN, name and state. locationRestricted is true when Tesla reports the owner has disabled location sharing. Does not wake any car. Tesla scope: vehicle_device_data.",
       inputSchema: z.object({}).strict(),
       annotations: READ,
       scopes: READ_SCOPES,
@@ -226,6 +276,7 @@ export function toolDefinitions(owner: OwnerStub): ToolDefinition[] {
           vin: vehicle.vin,
           name: vehicle.displayName,
           state: vehicle.state,
+          ...(vehicle.locationRestricted ? { locationRestricted: true } : {}),
         }));
         const summary = vehicles.length
           ? vehicles.map((vehicle) => `${vehicle.name ?? "Unnamed car"} is ${vehicle.state}`).join(". ")
@@ -262,10 +313,10 @@ export function toolDefinitions(owner: OwnerStub): ToolDefinition[] {
     {
       name: "tesla_wake",
       description:
-        "Wake the car so it can report status or take commands. Requires confirm set to true after the user asks. Waking uses a little battery; the car usually comes online within 30 seconds. Tesla scope: vehicle_cmds.",
+        "Wake the car so it can report status or take commands. Requires confirm set to true after the user asks. Waking uses a little battery. Tesla scope: vehicle_device_data.",
       inputSchema: z.object({ vehicle_id: vehicleId, confirm, dryRun }).strict(),
       annotations: COMMAND,
-      scopes: COMMAND_SCOPES,
+      scopes: READ_SCOPES,
       handler: (input) =>
         commandGate(owner, "wake", input, "wake the car", async () => {
           const woke = await owner.wake({ vehicleId: input.vehicle_id as string | undefined });
@@ -283,28 +334,28 @@ export function toolDefinitions(owner: OwnerStub): ToolDefinition[] {
     {
       name: "tesla_lock",
       description:
-        "Lock the car's doors with a signed command. Wakes the car if it is asleep, waits for it to come online, retries, and reads the lock state back; can take a few minutes when the car is asleep. Requires confirm set to true after the user asks. Locking an already locked car is fine. On failure, `reason` says why (for example pairing_required, wake_timeout, still_unlocked). Tesla scope: vehicle_cmds.",
+        "Lock the car's doors with a signed command. Wakes the car if asleep, retries and reads back the lock state. This can take several minutes. Requires confirm set to true after the user asks. Only report locked if confirmed is true. If the lock was accepted but could not be verified, locked is null. On failure, reason says why. Tesla scope: vehicle_cmds, plus vehicle_device_data.",
       inputSchema: z.object({ vehicle_id: vehicleId, confirm, dryRun }).strict(),
       annotations: COMMAND,
-      scopes: COMMAND_SCOPES,
+      scopes: LOCK_SCOPES,
       handler: (input) =>
         commandGate(owner, "lock", input, "lock the car", async () => {
           const locked = await owner.lock({ vehicleId: input.vehicle_id as string | undefined });
           if (!locked.ok) return failure(locked.error);
           const { detail, confirmed } = locked.data;
-          let summary =
-            detail === "already_locked"
+          const summary = !confirmed
+            ? "Tesla accepted the lock command. The lock state is unknown. Check the car before relying on it."
+            : detail === "already_locked"
               ? "The car was already locked."
               : detail === "locked_after_wake"
                 ? "The car woke up and is now locked."
                 : "The car is locked.";
-          if (!confirmed) summary += " Tesla accepted the command, but the car's lock state could not be read back.";
           return result({
             summary,
-            locked: true,
+            locked: confirmed ? true : null,
             confirmed,
             vehicleId: locked.data.vehicleId,
-            detail,
+            detail: confirmed ? detail : "accepted_unconfirmed",
             attempts: locked.data.attempts,
             woke: locked.data.woke,
           });

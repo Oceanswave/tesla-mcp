@@ -34,9 +34,12 @@ export function bytesToHex(value: Uint8Array): string {
 }
 
 export function bytesToBase64(value: Uint8Array): string {
-  let binary = "";
-  for (const byte of value) binary += String.fromCharCode(byte);
-  return btoa(binary);
+  // Keep the argument list bounded even for a multi-megabyte invoice.
+  const chunks: string[] = [];
+  for (let offset = 0; offset < value.byteLength; offset += 8192) {
+    chunks.push(String.fromCharCode(...value.subarray(offset, offset + 8192)));
+  }
+  return btoa(chunks.join(""));
 }
 
 export function bytesFromBase64(value: string, maxLength = 131_072): Uint8Array {

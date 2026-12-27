@@ -30,6 +30,7 @@ import {
   parseSessionInfo,
   responseRequestHash,
   SIGNED_COMMANDS,
+  splitCommandParameters,
 } from "../src/tesla/vcp/protocol";
 import { TeslaVcpCore, VcpError } from "../src/tesla/vcp/session";
 import HONK from "./vectors/infotainment-honk.json";
@@ -250,6 +251,7 @@ describe("VCSEC vectors match Tesla's vehicle-command (Go)", () => {
       ),
     ).toBe(TESLA.handshake.request);
     const info = parseSessionInfo(bytesFromHex(TESLA.handshake.session_info));
+    expect(info.supportsDetached).toBe(false);
     expect(info.counter).toBe(TESLA.inputs.session_counter);
     expect(info.clockTime).toBe(TESLA.inputs.clock_time);
     expect(bytesToHex(info.epoch)).toBe(TESLA.inputs.epoch);
@@ -434,6 +436,89 @@ describe("infotainment vectors match Tesla's vehicle-command (Go)", () => {
       code: "status_unknown",
       stage: "response_not_encrypted",
     });
+  });
+});
+
+describe("negotiated infotainment encryption against Tesla's Go signer", () => {
+  const { detached } = HONK;
+  function session(options: { wrongTag?: boolean; wrongReply?: boolean } = {}) {
+    const sent: string[] = [];
+    const randoms = [
+      ROUTING,
+      UUID_HANDSHAKE,
+      ...detached.commands.flatMap((command) => [bytesFromHex(`${command.nonce}00000000`), bytesFromHex(command.uuid)]),
+    ];
+    const core = new TeslaVcpCore({
+      fleetBaseUrl: "https://fleet-api.tesla.test",
+      privateKeyPkcs8Base64: CLIENT.pkcs8Base64,
+      publicKeyPem: CLIENT.publicKeyPem,
+      now: () => 1_900_000_000_000,
+      randomBytes16: () => randoms.shift() as Uint8Array,
+      sleep: async () => {},
+      fetchFn: async (_input, init) => {
+        const message = JSON.parse(String(init?.body)).routable_message as string;
+        sent.push(bytesToHex(Uint8Array.from(atob(message), (c) => c.charCodeAt(0))));
+        const reply =
+          sent.length === 1
+            ? concatBytes(
+                encodeLengthDelimited(7, new Uint8Array([0x08, DOMAIN_INFOTAINMENT])),
+                encodeLengthDelimited(
+                  13,
+                  encodeLengthDelimited(
+                    6,
+                    encodeLengthDelimited(
+                      1,
+                      bytesFromHex(options.wrongTag ? HONK.handshake.session_info_tag : detached.session_info_tag),
+                    ),
+                  ),
+                ),
+                encodeLengthDelimited(15, bytesFromHex(detached.session_info)),
+                encodeLengthDelimited(50, UUID_HANDSHAKE),
+              )
+            : bytesFromHex(detached.commands[sent.length - 2]?.response ?? "");
+        if (options.wrongReply && sent.length > 1) {
+          const tag = parseRoutableResponse(reply).responseTag;
+          if (!tag) throw new Error("fixture missing reply tag");
+          const pos = bytesToHex(reply).indexOf(bytesToHex(tag)) / 2;
+          reply[pos] = (reply[pos] as number) ^ 1;
+        }
+        return Response.json({ response: bytesToBase64(reply) });
+      },
+    });
+    const request = { vin: VIN, accessToken: "test-access-token-0123456789" };
+    return {
+      sent,
+      honk: () => core.command({ ...request, command: "honk_horn" }),
+      activate: () => core.command({ ...request, command: "parental_controls_activate", params: { pin: "0123" } }),
+    };
+  }
+
+  it("matches both parameterless and PIN-bearing requests and verifies the replies in one session", async () => {
+    expect(parseSessionInfo(bytesFromHex(detached.session_info)).supportsDetached).toBe(true);
+    const run = session();
+    await run.honk();
+    await run.activate();
+    expect(run.sent).toEqual([HONK.handshake.request, ...detached.commands.map((c) => c.request)]);
+    expect(run.sent[2]).not.toContain("30313233");
+  });
+
+  it("will not trust an unsigned capability change or retry a failed encrypted reply", async () => {
+    const handshake = session({ wrongTag: true });
+    await expect(handshake.honk()).rejects.toMatchObject({ stage: "handshake_tag_mismatch" });
+    expect(handshake.sent).toHaveLength(1);
+    const reply = session({ wrongReply: true });
+    await expect(reply.honk()).rejects.toMatchObject({
+      code: "status_unknown",
+      stage: "command_response_authentication",
+    });
+    expect(reply.sent).toHaveLength(2);
+  });
+
+  it("requires exactly one service and one command in the authenticated prefix", () => {
+    for (const bad of ["", "1001", "1200", "120410011001", "1202520012025200"]) {
+      expect(() => splitCommandParameters(bytesFromHex(bad))).toThrow();
+    }
+    expect(() => responseRequestHash(DOMAIN_INFOTAINMENT, new Uint8Array(32), true)).toThrow();
   });
 });
 

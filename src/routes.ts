@@ -24,6 +24,7 @@ import {
 } from "./oauth/server";
 import type { SignInResult } from "./owner/state";
 import { authorizeUrl, signInRedirectUri } from "./tesla/oauth";
+import { SERVER_VERSION } from "./version";
 
 export const PUBLIC_KEY_PATH = "/.well-known/appspecific/com.tesla.3p.public-key.pem";
 export const MAX_MCP_BODY_BYTES = 65_536;
@@ -176,7 +177,8 @@ async function route(request: Request, env: Env, ctx: ExecutionContext, options:
   if (request.method === "OPTIONS" && corsPath(url.pathname)) return new Response(null, { status: 204 });
   if (url.pathname === MCP_PATH) return handleMcp(request, env, options.authenticator ?? bearerTokenAuthenticator);
   if (read && url.pathname === "/") return text(HOME_PAGE, 200, "text/html; charset=utf-8");
-  if (read && url.pathname === "/healthz") return Response.json({ status: "ok", service: "tesla-mcp" });
+  if (read && url.pathname === "/healthz")
+    return Response.json({ status: "ok", service: "tesla-mcp", version: SERVER_VERSION });
   if (read && url.pathname === PUBLIC_KEY_PATH) {
     const response = text(env.TESLA_PUBLIC_KEY_PEM, 200, "application/x-pem-file");
     response.headers.set("Cache-Control", "public, max-age=3600");

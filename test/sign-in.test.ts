@@ -370,6 +370,73 @@ describe("GET /callback", () => {
     expect((await flow.get(`/callback?code=abc&state=${await flow.login()}`)).status).toBe(403);
   });
 
+  it("serializes simultaneous first sign-ins so only one account can be adopted", async () => {
+    const ownerId = uniqueName("concurrent");
+    const stub = owner(ownerId);
+    const fake = tesla();
+    fake.tokenResponder = (form) =>
+      Response.json({
+        access_token: accessToken(String(form.get("code")), SCOPES),
+        refresh_token: crypto.randomUUID(),
+        expires_in: 3600,
+      });
+    const redirectUri = `${BASE}/callback`;
+    const results = await runInDurableObject(stub, async (instance: OwnerState) => {
+      Object.assign(instance, { env: { ...env, TESLA_BOOTSTRAP_REFRESH_TOKEN: "" } });
+      const states = await Promise.all([instance.beginSignIn(redirectUri), instance.beginSignIn(redirectUri)]);
+      return Promise.all(
+        states.map((state, index) =>
+          instance.completeSignIn({ state, redirectUri, error: null, code: `account-${index}` }),
+        ),
+      );
+    });
+    expect(results.filter((r) => r.ok)).toHaveLength(1);
+    expect(results).toContainEqual({ ok: false, reason: "account_mismatch" });
+    const tokens = await storedTokens(ownerId);
+    expect(accessTokenClaims(tokens?.accessToken ?? null).sub).toBe(`account-${results.findIndex((r) => r.ok)}`);
+    expect((await stub.auditRecent(5)).filter((row) => row.outcome === "ok")).toHaveLength(1);
+  });
+
+  it("refuses an unidentifiable first account", async () => {
+    const ownerId = uniqueName("unknown-owner");
+    tesla(" ");
+    await runInDurableObject(owner(ownerId), (instance: OwnerState) => {
+      Object.assign(instance, { env: { ...env, TESLA_BOOTSTRAP_REFRESH_TOKEN: "" } });
+    });
+    const flow = browser(ownerId);
+    expect((await flow.get(`/callback?code=abc&state=${await flow.login()}`)).status).toBe(502);
+    expect(await storedTokens(ownerId)).toBeNull();
+  });
+
+  it("does not let an outage during first bootstrap race a browser sign-in", async () => {
+    const ownerId = uniqueName("bootstrap-outage");
+    const fake = tesla();
+    const respond = fake.tokenResponder;
+    fake.tokenResponder = (form) =>
+      form.get("grant_type") === "refresh_token" ? Response.json({}, { status: 503 }) : respond(form);
+    const flow = browser(ownerId);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect((await flow.get(`/callback?code=abc&state=${await flow.login()}`)).status).toBe(502);
+    }
+    expect(fake.tokenRequests.map((form) => form.get("grant_type"))).toEqual(["refresh_token", "refresh_token"]);
+    expect((await storedTokens(ownerId))?.accessToken).toBeNull();
+  });
+
+  it("never changes accounts on an ordinary token refresh", async () => {
+    const ownerId = uniqueName("refresh");
+    const stub = owner(ownerId);
+    tesla("first");
+    expect((await stub.listVehicles()).ok).toBe(true);
+    const before = await storedTokens(ownerId);
+    vi.restoreAllMocks();
+    tesla("second");
+    await runInDurableObject(stub, async (instance: OwnerState) => {
+      await expect(instance.getAccessToken(true)).rejects.toThrow(/sign-in has expired/);
+    });
+    expect((await stub.authStatus()).authState).toBe("reauth_required");
+    expect((await storedTokens(ownerId))?.accessToken === before?.accessToken).toBe(true);
+  });
+
   it("sends client_secret when configured", async () => {
     const fake = tesla();
     const secret = `secret-${crypto.randomUUID()}`;

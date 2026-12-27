@@ -27,10 +27,8 @@ export type LockPolicy = {
 };
 
 // One policy for every lock, whoever calls it. Seven minutes bounds a single
-// tool call: a caller that waits on tesla_lock (a person, an assistant, or a
-// scheduled routine) gets an answer, and one more signed command already in
-// flight (handshake and command retries can take about five minutes when every
-// Tesla call times out) plus the lock-state check after it can still finish.
+// tool call's starts. A signed command already in flight can still finish
+// after that (including any handshake and command retries).
 export const LOCK_POLICY: LockPolicy = { maxAttempts: 4, wakeTimeoutMs: 90_000, budgetMs: 7 * 60_000 };
 
 export type LockOptions = {
@@ -60,6 +58,11 @@ const FATAL = new Set<VcpErrorCode>([
   "unauthorized",
   "forbidden",
   "remote_access_required",
+  "payment_required",
+  "incorrect_region",
+  "account_locked",
+  "precondition_failed",
+  "not_supported",
   "rate_limited",
 ]);
 
@@ -84,32 +87,30 @@ async function wakeAndWait(deps: LockDeps, timeoutMs: number, deadline: number):
     );
     await deps.sleep(delay);
     slept += delay;
+    if (deps.now() >= deadline || elapsed() >= timeoutMs) break;
     if ((await deps.getState()) === "online") return true;
   }
   return false;
 }
 
-/** Ask the car whether it is locked, polling again while the answer is unknown. */
-async function pollLocked(deps: LockDeps): Promise<boolean | null> {
-  let locked = await deps.isLocked();
-  for (const delay of STATUS_POLL_DELAYS) {
-    if (locked !== null) break;
-    await deps.sleep(delay);
-    locked = await deps.isLocked();
-  }
-  return locked;
-}
-
-/** Read the lock state back after Tesla accepted a lock. The state can lag
- * the command by a moment, so poll a few times until it reads locked. Never
- * throws: the lock already went through, only the confirmation is missing. */
-async function readBackLocked(deps: LockDeps): Promise<boolean | null> {
-  const read = () => deps.isLocked().catch(() => null);
-  let locked = await read();
-  for (const delay of STATUS_POLL_DELAYS) {
-    if (locked === true) break;
-    await deps.sleep(delay);
-    locked = await read();
+/** After acceptance, give a lagging lock state time to settle. A missed
+ * reading never erases a definite unlocked result. After a lost reply, a
+ * definite reading in either direction is enough to decide what to do. */
+async function pollLocked(deps: LockDeps, deadline: number, accepted: boolean): Promise<boolean | null> {
+  let locked: boolean | null = null;
+  for (const delay of [0, ...STATUS_POLL_DELAYS]) {
+    if (deps.now() + delay >= deadline) break;
+    if (delay) await deps.sleep(delay);
+    if (deps.now() >= deadline) break;
+    try {
+      locked = (await deps.isLocked()) ?? locked;
+    } catch (error) {
+      // Transient errors are reported as null. Stop on permanent failures
+      // such as missing permission or rate limiting, without another send.
+      if (locked === false) throw error;
+      break;
+    }
+    if (locked === true || (!accepted && locked === false)) break;
   }
   return locked;
 }
@@ -124,23 +125,22 @@ export async function lockWithRetry(
   let lastCode: LockFailureCode = "vehicle_unavailable";
   let lastDetail = "not_attempted";
 
-  if ((await deps.getState()) !== "online") {
+  if (deps.now() < deadline && (await deps.getState()) !== "online" && deps.now() < deadline) {
     woke = true;
     if (!(await wakeAndWait(deps, policy.wakeTimeoutMs, deadline))) {
       lastCode = "wake_timeout";
       lastDetail = "vehicle did not come online after wake";
     }
   }
-  // The first attempt always runs; later ones only start within the budget.
   for (let attempt = 1; attempt <= policy.maxAttempts; attempt++) {
-    if (attempt > 1 && deps.now() >= deadline) {
+    if (deps.now() >= deadline) {
       return { ok: false, code: lastCode, detail: `${lastDetail} time_budget_exhausted`, attempts: attempt - 1, woke };
     }
     const result = await deps.sendLock();
     const locked = woke ? "locked_after_wake" : "locked";
     let code: LockFailureCode;
     if (result.ok) {
-      const state = options.confirmLocked ? await readBackLocked(deps) : null;
+      const state = options.confirmLocked ? await pollLocked(deps, deadline, true) : null;
       if (state !== false) return { ok: true, detail: locked, attempts: attempt, woke, confirmed: state === true };
       // Tesla accepted the command but the car still reports unlocked.
       code = "still_unlocked";
@@ -157,11 +157,11 @@ export async function lockWithRetry(
         // The response was lost, so the lock may have run. Never resend while
         // the outcome is still unknown; only a car that reports itself
         // unlocked gets another attempt.
-        const state = await pollLocked(deps);
+        const state = await pollLocked(deps, deadline, false);
         if (state === true) return { ok: true, detail: locked, attempts: attempt, woke, confirmed: true };
         if (state === null) return { ok: false, code, detail: stage, attempts: attempt, woke };
       } else {
-        if (code === "command_rejected" && (await deps.isLocked()) === true) {
+        if (code === "command_rejected" && deps.now() < deadline && (await deps.isLocked()) === true) {
           // The car refuses to lock because it already is.
           return { ok: true, detail: "already_locked", attempts: attempt, woke, confirmed: true };
         }
@@ -180,7 +180,7 @@ export async function lockWithRetry(
         lastDetail = "vehicle did not come online after wake";
       }
     } else {
-      await deps.sleep(RETRY_DELAY_MS);
+      await deps.sleep(Math.min(RETRY_DELAY_MS, Math.max(0, deadline - deps.now())));
     }
   }
   return { ok: false, code: lastCode, detail: lastDetail, attempts: policy.maxAttempts, woke };
