@@ -11,6 +11,7 @@ describe("public release", () => {
       expect(parsed.vars[key] === "", key).toBe(true);
     }
     expect(parsed.vars.DANGEROUS_COMMANDS_ENABLED).toBe("false");
+    expect(parsed.vars.OAUTH_SESSION_EXPIRY_ENABLED).toBe("true");
     expect(parsed.vars.NOTIFY_DRY_RUN).toBe("false");
     expect(parsed.vars).not.toHaveProperty("NOTIFY_URL");
     expect(parsed.vars).not.toHaveProperty("NOTIFY_AUTH");

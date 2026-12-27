@@ -6,7 +6,7 @@
 // resource come from the request's origin, registration is held to the
 // redirect allowlist, and the protected-resource metadata (RFC 9728).
 
-import { OAuthAuthorizationServer } from "@cloudflare/workers-oauth-provider";
+import { GrantType, OAuthAuthorizationServer, OAuthError } from "@cloudflare/workers-oauth-provider";
 import type { Env } from "../env";
 import { allowedRedirectUris } from "./redirects";
 
@@ -35,15 +35,21 @@ function usableOrigin(url: URL): boolean {
   return url.protocol === "http:" && (url.hostname === "localhost" || url.hostname === "127.0.0.1");
 }
 
-// One instance per origin and allowlist: the library fixes its issuer and
-// resource at construction, and the registration callback has no env.
+export function persistentApprovals(env: Env): boolean {
+  return env.OAUTH_SESSION_EXPIRY_ENABLED === "false";
+}
+
+// The library fixes the issuer, resources and expiration policy at construction.
 const servers = new Map<string, OAuthAuthorizationServer<Env>>();
 
 export function authorizationServer(url: URL, env: Env): OAuthAuthorizationServer<Env> | null {
   if (!usableOrigin(url)) return null;
   const origin = url.origin;
   const extra = env.OAUTH_EXTRA_REDIRECT_URIS ?? "";
-  const key = `${origin}\n${extra}`;
+  // Public registration alone must never allocate a permanent client. The
+  // owner can promote it only after passing the approval checks in /authorize.
+  const persistent = persistentApprovals(env) && url.pathname !== REGISTER_PATH;
+  const key = JSON.stringify([origin, extra, persistent]);
   const existing = servers.get(key);
   if (existing) return existing;
   const server = new OAuthAuthorizationServer<Env>({
@@ -52,6 +58,18 @@ export function authorizationServer(url: URL, env: Env): OAuthAuthorizationServe
     authorizeEndpoint: AUTHORIZE_PATH,
     tokenEndpoint: TOKEN_PATH,
     clientRegistrationEndpoint: REGISTER_PATH,
+    // In the provider, omitting these options selects the normal lifetimes.
+    // Explicit undefined removes the deadline. Zero would disable refresh.
+    ...(persistent ? { refreshTokenTTL: undefined, clientRegistrationTTL: undefined } : {}),
+    // A policy change between approval and code exchange must not silently
+    // upgrade a 30-day approval. Existing refreshes keep their stored policy.
+    tokenExchangeCallback: persistent
+      ? ({ grantType, props }) => {
+          if (grantType === GrantType.AUTHORIZATION_CODE && props?.persistentApproval !== true) {
+            throw new OAuthError("invalid_grant", { description: "Session policy changed. Reconnect the client." });
+          }
+        }
+      : undefined,
     clientRegistrationCallback: ({ clientMetadata }) => {
       if (allowedRedirectUris(clientMetadata.redirect_uris, { OAUTH_EXTRA_REDIRECT_URIS: extra })) return;
       // These are supplied by the client and may include private query parameters.

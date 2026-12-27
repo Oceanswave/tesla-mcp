@@ -503,13 +503,29 @@ where MCP clients start OAuth discovery. The host is the one the request was sen
 | `POST /token`                                                                            | Exchanges the code (with the PKCE verifier) and refreshes tokens. Refresh tokens rotate: once the new one is used, the old one is dead. Also handles revocation (RFC 7009).                                 |
 | `GET, POST /admin/clients`, `DELETE /admin/clients/<id>`                                 | Static clients (below). Needs `MCP_BEARER_TOKEN`.                                                                                                                                                           |
 
-Access tokens last an hour and refresh tokens 30 days. Tokens, codes, and client secrets are stored in the `OAUTH_KV`
-namespace only as hashes (by [`@cloudflare/workers-oauth-provider`](https://github.com/cloudflare/workers-oauth-provider)).
+### OAuth session lifetime
+
+By default, an owner approval expires **30 days after sign-in**, even for a client that refreshes every hour.
+To allow approved clients to keep refreshing until you revoke access, set `OAUTH_SESSION_EXPIRY_ENABLED` to
+the string `"false"` in `vars` in the ignored `wrangler.owner.jsonc` and deploy. The approval page shows
+the lifetime before you approve. Missing or unrecognized values keep the 30-day limit.
+
+- This setting applies to **new approvals**. Reconnect an existing client once to pick up a changed lifetime.
+  Re-enabling expiry does not shorten previously issued approvals. Revoke a client to end its access.
+- A persistent approval keeps its client registration. Public registrations without approval still have the
+  provider's 90-day cleanup timer. Protect the client's refresh token and revoke lost or unused clients
+  through [client management](#static-clients-one-per-agent).
+- Access tokens still last one hour. The client must refresh and save each rotated token. Provider downtime,
+  revocation or a lost credential can still require reconnection. The static `MCP_BEARER_TOKEN` has no
+  scheduled expiry. Tesla account sign-in and vehicle sessions are separate.
+
+Tokens, codes and client secrets are stored only as hashes in `OAUTH_KV` by
+[Cloudflare's OAuth provider](https://github.com/cloudflare/workers-oauth-provider/blob/main/docs/advanced-configuration.md#token-and-client-lifetimes).
 `/mcp`, `/token`, `/register`, and `/.well-known/*` answer CORS preflights before any authentication, allow the
 `Authorization`, `Content-Type`, `Mcp-Session-Id`, and `Mcp-Protocol-Version` headers, and expose `WWW-Authenticate`.
 
 **The approval page** is gated by the `OAUTH_ADMIN_PASSPHRASE` secret. Each page carries a one-time approval token
-bound to that exact request (10 minutes, single use), so a form cannot be replayed or posted from elsewhere. After 5
+bound to that exact request and lifetime (10 minutes, single use), so a form cannot be replayed or posted from elsewhere. After 5
 wrong passphrases from one IP, that IP is refused for 15 minutes. Only approve a connection you just started.
 
 ### Claude (custom connector)
